@@ -23,9 +23,14 @@ pub struct HotkeyManager {
 impl HotkeyManager {
     /// 默认全局呼出快捷键：
     /// - macOS：`Option + Space`（`Modifiers::ALT`）
-    /// - Windows / Linux：`Alt + Space`
+    /// - Windows / Linux：`Ctrl + Space`（Windows 上 `Alt + Space` 被系统保留给窗口菜单，
+    ///   `RegisterHotKey` 会失败，无法作为全局热键）
     pub fn default_hotkey() -> HotKey {
-        HotKey::new(Some(Modifiers::ALT), Code::Space)
+        #[cfg(target_os = "macos")]
+        let hotkey = HotKey::new(Some(Modifiers::ALT), Code::Space);
+        #[cfg(not(target_os = "macos"))]
+        let hotkey = HotKey::new(Some(Modifiers::CONTROL), Code::Space);
+        hotkey
     }
 
     /// 解析用户配置中的快捷键字符串（例如 `"Alt+Space"`、`"Option+Space"`、`"Cmd+Shift+K"`）。

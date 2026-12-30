@@ -14,7 +14,7 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
-            // 读取用户配置的自定义快捷键（若为空或解析失败则回退到默认 Option/Alt + Space）
+            // 读取用户配置的自定义快捷键（若为空或解析失败则回退到平台默认：macOS Option+Space，Windows/Linux Ctrl+Space）
             let custom_hotkey = Storage::default_location()
                 .ok()
                 .and_then(|st| {
@@ -34,7 +34,7 @@ fn main() {
             };
 
             let window_options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(680.), px(440.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(680.), px(440.)), cx)),
                 titlebar: None,
                 focus: true,
                 show: true,
@@ -43,6 +43,9 @@ fn main() {
             };
 
             let open_task = gpui_kit::open_window(window_options, cx, |window, cx| {
+                // Windows 上 cx.activate() 是空实现，用窗口级 activate_window 抢前台焦点，
+                // 否则失焦自动隐藏逻辑会立刻把刚启动的窗口最小化。
+                window.activate_window();
                 let view = cx.new(|cx| LauncherView::new(window, cx));
 
                 // 通过 GPUI 异步执行器零轮询监听全局快捷键事件

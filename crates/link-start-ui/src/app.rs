@@ -4,7 +4,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, ScrollStrategy,
+    App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Render, ScrollStrategy,
     SharedString, Subscription, UniformListScrollHandle, Window, div, px, rgb, uniform_list,
 };
 use link_start_core::{
@@ -32,6 +32,7 @@ pub struct LauncherView {
     results: Vec<SearchItem>,
     selected_index: usize,
     is_scanning: bool,
+    is_hidden: bool,
     status_toast: Option<SharedString>,
     scroll_handle: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -46,7 +47,7 @@ impl LauncherView {
         });
 
         // 启动时默认聚焦顶部搜索框
-        window.focus(&input_state.read(cx).focus_handle(cx));
+        window.focus(&input_state.read(cx).focus_handle(cx), cx);
 
         let storage = Storage::default_location().ok();
         let config = storage
@@ -83,12 +84,9 @@ impl LauncherView {
             }
         });
 
-        // 窗口失焦时自动隐藏启动器
-        let blur_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
-                this.hide_window(window, cx);
-            }
-        });
+        // 不使用窗口失焦自动隐藏：Windows 上 GPUI 的 WM_ACTIVATE 回调在启动阶段
+        // 会出现 active 抖动，导致窗口刚拉起就被误隐藏。隐藏统一由 Esc / 全局热键 /
+        // 内置命令通过 hide_window 显式控制。
 
         // 后台线程扫描本机应用，不阻塞首屏拉起
         let scan_rx = AppScanner::scan_in_background();
@@ -140,9 +138,10 @@ impl LauncherView {
             results: Vec::new(),
             selected_index: 0,
             is_scanning: true,
+            is_hidden: false,
             status_toast: None,
             scroll_handle: UniformListScrollHandle::new(),
-            _subscriptions: vec![input_sub, blur_sub],
+            _subscriptions: vec![input_sub],
         }
     }
 
@@ -176,15 +175,15 @@ impl LauncherView {
         )));
     }
 
-    /// 供全局快捷键调用：呼出时重置输入并聚焦，已激活时隐藏。
+    /// 供全局快捷键调用：按显式隐藏状态切换，避免依赖 Windows 上不可靠的窗口激活状态。
     pub fn toggle_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.is_window_active() {
-            self.hide_window(window, cx);
-        } else {
+        if self.is_hidden {
+            self.is_hidden = false;
             self.reset_and_focus(window, cx);
-            cx.activate(true);
             window.activate_window();
             cx.notify();
+        } else {
+            self.hide_window(window, cx);
         }
     }
 
@@ -194,15 +193,19 @@ impl LauncherView {
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.refresh_results("");
-        window.focus(&self.input_state.read(cx).focus_handle(cx));
+        window.focus(&self.input_state.read(cx).focus_handle(cx), cx);
     }
 
     fn hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_hidden = true;
         self.status_toast = None;
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.refresh_results("");
+        // Windows 上 GPUI 的 cx.hide() 是空实现，需调用窗口级 minimize 才能真正隐藏；
+        // macOS 仍由 cx.hide() 处理，两者同时调用可跨平台生效。
         cx.hide();
+        window.minimize_window();
     }
 
     fn refresh_results(&mut self, query: &str) {
@@ -514,7 +517,7 @@ impl LauncherView {
                     .child(
                         div()
                             .text_sm()
-                            .font_semibold()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xf3f5f9))
                             .truncate()
                             .child(title),
