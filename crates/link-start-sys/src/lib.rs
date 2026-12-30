@@ -1,0 +1,16 @@
+pub mod clipboard;
+pub mod file_search;
+pub mod hotkey;
+pub mod launcher;
+pub mod platform;
+pub mod plugin_host;
+pub mod scanner;
+pub mod storage;
+
+pub use clipboard::{Clipboard, ClipboardWatcher};
+pub use file_search::FileSearchProvider;
+pub use hotkey::{HotkeyManager, SystemEvent};
+pub use launcher::AppLauncher;
+pub use plugin_host::{ExternalPluginProvider, discover_plugins};
+pub use scanner::{AppScanner, InstalledAppsProvider};
+pub use storage::{AppConfig, Storage};

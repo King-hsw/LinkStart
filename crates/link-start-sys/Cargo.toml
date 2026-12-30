@@ -1,0 +1,18 @@
+[package]
+name = "link-start-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+async-channel = { workspace = true }
+dirs = { workspace = true }
+global-hotkey = { workspace = true }
+link-start-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = { workspace = true }

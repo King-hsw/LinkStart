@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/link-start-core",
+    "crates/link-start-sys",
+    "crates/link-start-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+async-channel = "2"
+dirs = "5"
+global-hotkey = "0.8"
+gpui-kit = "1"
+nucleo-matcher = "0.3"
+pinyin = "0.11"
+plist = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+
+link-start-core = { path = "crates/link-start-core" }
+link-start-sys = { path = "crates/link-start-sys" }

@@ -1,0 +1,11 @@
+[package]
+name = "link-start-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nucleo-matcher = { workspace = true }
+pinyin = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

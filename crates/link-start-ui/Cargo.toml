@@ -1,0 +1,16 @@
+[package]
+name = "link-start-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "link-start"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+gpui-kit = { workspace = true }
+link-start-core = { workspace = true }
+link-start-sys = { workspace = true }
+tracing = { workspace = true }

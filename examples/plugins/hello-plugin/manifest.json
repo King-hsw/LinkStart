@@ -1,0 +1,11 @@
+{
+  "id": "plugin.hello",
+  "name": "Hello Echo",
+  "version": "0.1.0",
+  "description": "Link Start 外部插件协议示例：输入 `hi <内容>` 生成可一键复制的问候语",
+  "keyword": "hi",
+  "command": "python3",
+  "args": ["run.py"],
+  "mode": "dynamic",
+  "timeout_ms": 800
+}
