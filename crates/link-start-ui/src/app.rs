@@ -4,12 +4,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, Entity, FocusHandle, Focusable,
-    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Pixels, Point, Render, RetainAllImageCache, Rgba, ScrollStrategy, SharedString, SpringConfig,
-    SpringState, Subscription, UniformListScrollHandle, Window, WindowAppearance, WindowControlArea,
-    div, ease_out_quint, hsla, img, point, pulsating_between, px, rgba, transparent_black,
-    uniform_list,
+    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, DispatchPhase, Entity,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RetainAllImageCache, Rgba, ScrollStrategy,
+    SharedString, SpringConfig, SpringState, Subscription, UniformListScrollHandle, Window,
+    WindowAppearance, WindowControlArea, canvas, div, ease_out_quint, hsla, img, point,
+    pulsating_between, px, rgba, transparent_black, uniform_list,
 };
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::size;
@@ -351,10 +351,11 @@ pub struct LauncherView {
     window_height_target: f32,
     window_height_last_step: Option<Instant>,
     window_height_animating: bool,
-    /// 输入框内按下左键的起点（逻辑像素）：位移超过阈值才转为拖动窗口，
-    /// 保证单击定位光标、拖选文本与拖动窗口可以共存。
-    input_drag_origin: Option<Point<Pixels>>,
-    /// Windows 上输入框拖动窗口的手动跟随状态（GPUI 未实现 `start_window_move`）。
+    /// 输入框内按下左键的起点（逻辑像素）与按下时输入是否为空：
+    /// - 输入为空时任意方向越过阈值即可拖动窗口；
+    /// - 输入非空时水平拖动优先保留给文本拖选，仅明显纵向拖拽才转为拖动窗口。
+    input_drag_origin: Option<(Point<Pixels>, bool)>,
+    /// Windows 上已激活的输入框窗口拖动会话（仅在越过拖动阈值后创建，松手/失焦立即清理）。
     #[cfg(target_os = "windows")]
     input_window_drag: Option<link_start_sys::WindowDrag>,
     #[cfg(target_os = "macos")]
@@ -419,6 +420,10 @@ impl LauncherView {
 
         // 从 Dock / 任务栏直接重新激活窗口时同步可见状态（绝不在失焦时自动隐藏，避免 Windows 启动抖动）
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            // 失焦时务必清理可能残余的窗口拖动状态，防止系统取消鼠标捕获后下次划过触发跳变。
+            if !window.is_window_active() {
+                this.reset_input_drag();
+            }
             // Windows 上 SW_HIDE 后 GPUI 仍可能补发一次 active=true 的激活回调，
             // 必须结合原生可见性判断，避免把已隐藏窗口的 is_hidden 误清为 false 导致热键二次失效。
             if window.is_window_active() && Self::native_window_visible(window) {
@@ -689,51 +694,73 @@ impl LauncherView {
     }
 
     /// 在输入框区域按下左键时记录起点；真正的点击 / 文本选择仍由输入框正常处理。
-    pub(crate) fn on_input_mouse_down(&mut self, position: Point<Pixels>, window: &Window) {
-        self.input_drag_origin = Some(position);
+    pub(crate) fn on_input_mouse_down(&mut self, position: Point<Pixels>, cx: &Context<Self>) {
+        let input_is_empty = self.input_state.read(cx).value().is_empty();
+        self.input_drag_origin = Some((position, input_is_empty));
         #[cfg(target_os = "windows")]
         {
-            // 按下时就记录起点光标与窗口位置，越过拖动阈值后窗口与光标位移严格对齐、无滞后。
-            self.input_window_drag =
-                Self::current_hwnd(window).and_then(link_start_sys::begin_window_drag);
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = window;
+            // 仅在越过拖动阈值后再启动窗口拖动，避免单击或文本拖选误留旧坐标。
+            self.input_window_drag = None;
         }
     }
 
-    /// 输入框内按住左键移动：位移超过 4px 后转为拖动窗口，未超过则保持原有点击/选择行为。
-    pub(crate) fn on_input_mouse_move(
+    fn is_input_drag_tracking(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        if self.input_window_drag.is_some() {
+            return true;
+        }
+        self.input_drag_origin.is_some()
+    }
+
+    /// 窗口级鼠标移动跟踪（不受输入框 30px 区域裁剪，Windows 借助 GPUI 鼠标捕获持续跟随光标）：
+    /// - 输入为空：任意方向位移 >= 4px 即可拖动窗口；
+    /// - 输入非空：水平位移优先让位给文本拖选，仅明显纵向拖拽才转为拖动窗口。
+    /// 返回 `true` 表示当前处于窗口拖动中，调用方应拦截事件避免输入框同时产生文本选区。
+    pub(crate) fn on_window_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
+        window: &mut Window,
+    ) -> bool {
+        if !self.is_input_drag_tracking() {
+            return false;
+        }
         if event.pressed_button != Some(MouseButton::Left) {
             self.reset_input_drag();
-            return;
+            return false;
         }
-        if let Some(origin) = self.input_drag_origin {
+        if let Some((origin, input_is_empty)) = self.input_drag_origin {
             let delta = event.position - origin;
-            if delta.x.as_f32().abs() < 4.0 && delta.y.as_f32().abs() < 4.0 {
-                return;
-            }
-            // 越过阈值：结束“待点击”状态，转为拖动窗口（点击定位光标与文本选择仍保持正常）。
-            self.input_drag_origin = None;
-            #[cfg(not(target_os = "windows"))]
-            {
-                _window.start_window_move();
-                return;
+            match classify_input_drag(delta.x.as_f32(), delta.y.as_f32(), input_is_empty) {
+                InputDragDecision::Pending => return false,
+                InputDragDecision::CancelForTextSelection => {
+                    self.reset_input_drag();
+                    return false;
+                }
+                InputDragDecision::StartWindowDrag => {
+                    self.input_drag_origin = None;
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        window.start_window_move();
+                        return true;
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        self.input_window_drag =
+                            Self::current_hwnd(window).and_then(link_start_sys::begin_window_drag);
+                    }
+                }
             }
         }
         #[cfg(target_os = "windows")]
         if let Some(drag) = self.input_window_drag.as_ref() {
             drag.move_to_cursor();
+            return true;
         }
+        let _ = window;
+        false
     }
 
-    /// 结束输入框拖动状态（松开左键或离开输入框时调用）。
+    /// 结束输入框拖动状态（松开左键、失焦或隐藏窗口时调用）。
     pub(crate) fn reset_input_drag(&mut self) {
         self.input_drag_origin = None;
         #[cfg(target_os = "windows")]
@@ -1118,6 +1145,7 @@ impl LauncherView {
     }
 
     fn hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_input_drag();
         if matches!(self.view_mode, ViewMode::RecordingHotkey { .. }) {
             self.cancel_hotkey_recorder(window, cx);
         }
@@ -3162,16 +3190,10 @@ impl Render for LauncherView {
                         .text_base()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, window, _| {
-                                this.on_input_mouse_down(event.position, window);
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                this.on_input_mouse_down(event.position, cx);
                             }),
                         )
-                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                            this.on_input_mouse_move(event, window, cx);
-                        }))
-                        .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| {
-                            this.reset_input_drag();
-                        }))
                         .child(Input::new(&self.input_state).appearance(false)),
                 )
                 // 非空时显示一键清空按钮（点击即收回紧凑搜索栏）
@@ -3442,14 +3464,47 @@ impl Render for LauncherView {
             palette.outer_border
         };
 
+        // 窗口级鼠标移动与松开监听器（不受内部 div 命中区域裁剪）：
+        // Windows 上快速拖出搜索框/窗口时仍持续跟随光标，在窗口外松开左键也必定重置拖动状态。
+        let weak_move = cx.weak_entity();
+        let weak_up = cx.weak_entity();
+        let window_drag_tracker = canvas(
+            |_, _, _| {},
+            move |_bounds, (), window, _| {
+                let weak_move = weak_move.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let dragging = weak_move
+                            .update(cx, |view, _| view.on_window_mouse_move(event, window))
+                            .unwrap_or(false);
+                        if dragging {
+                            cx.stop_propagation();
+                        }
+                    }
+                });
+                let weak_up = weak_up.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let _ = weak_up.update(cx, |view, _| {
+                            view.reset_input_drag();
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
+
         // 窗口四周留出透明留白，让圆角卡片外侧能画出柔和投影（浅色背景下也保持清晰轮廓）。
         div()
             .id("link-start-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .p(px(WINDOW_SHADOW_MARGIN))
+            .child(window_drag_tracker)
             .child(
                 div()
                     .id("link-start-card")
@@ -3507,6 +3562,34 @@ pub(crate) fn format_compact_count(count: usize) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputDragDecision {
+    Pending,
+    StartWindowDrag,
+    CancelForTextSelection,
+}
+
+/// 判定输入框内按下左键拖动时的手势意图：
+/// - 输入为空：无文本可选，任意方向越过 4px 即进入窗口拖动；
+/// - 输入非空：水平拖动优先让位给文本拖选，仅明显纵向拖拽（|dy| >= 6 且 |dy| > 1.5 * |dx|）才触发窗口拖动。
+fn classify_input_drag(dx: f32, dy: f32, input_is_empty: bool) -> InputDragDecision {
+    let abs_x = dx.abs();
+    let abs_y = dy.abs();
+    if input_is_empty {
+        if abs_x >= 4.0 || abs_y >= 4.0 {
+            InputDragDecision::StartWindowDrag
+        } else {
+            InputDragDecision::Pending
+        }
+    } else if abs_y >= 6.0 && abs_y > abs_x * 1.5 {
+        InputDragDecision::StartWindowDrag
+    } else if abs_x >= 4.0 {
+        InputDragDecision::CancelForTextSelection
+    } else {
+        InputDragDecision::Pending
+    }
+}
+
 fn is_gpui_supported_image(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -3517,4 +3600,42 @@ fn is_gpui_supported_image(path: &Path) -> bool {
                 "png" | "jpg" | "jpeg" | "webp" | "ico" | "svg" | "gif" | "bmp" | "tif" | "tiff"
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_drag_allows_empty_drag_but_preserves_horizontal_text_selection() {
+        // 空输入框：任意方向 >= 4px 进入窗口拖动
+        assert_eq!(classify_input_drag(2.0, 1.0, true), InputDragDecision::Pending);
+        assert_eq!(
+            classify_input_drag(5.0, 0.0, true),
+            InputDragDecision::StartWindowDrag
+        );
+        assert_eq!(
+            classify_input_drag(0.0, -4.5, true),
+            InputDragDecision::StartWindowDrag
+        );
+
+        // 非空输入框：水平拖动让位给文本拖选，纵向明显拖动才移动窗口
+        assert_eq!(classify_input_drag(2.0, 3.0, false), InputDragDecision::Pending);
+        assert_eq!(
+            classify_input_drag(4.5, 1.0, false),
+            InputDragDecision::CancelForTextSelection
+        );
+        assert_eq!(
+            classify_input_drag(-10.0, 5.0, false),
+            InputDragDecision::CancelForTextSelection
+        );
+        assert_eq!(
+            classify_input_drag(2.0, 7.0, false),
+            InputDragDecision::StartWindowDrag
+        );
+        assert_eq!(
+            classify_input_drag(0.0, -6.5, false),
+            InputDragDecision::StartWindowDrag
+        );
+    }
 }
