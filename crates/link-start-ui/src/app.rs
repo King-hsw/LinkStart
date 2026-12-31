@@ -38,7 +38,7 @@ pub(crate) const LAUNCHER_WIDTH: f32 = 680.0;
 /// 悬浮窗投影预留的透明边距（逻辑像素）：窗口实际尺寸 = 卡片尺寸 + 2 × 该值。
 /// 仅 Windows 启用（窗口逐像素透明且无系统投影）；macOS 由系统提供窗口阴影，Linux 保持不透明窗口。
 #[cfg(target_os = "windows")]
-pub(crate) const WINDOW_SHADOW_MARGIN: f32 = 18.0;
+pub(crate) const WINDOW_SHADOW_MARGIN: f32 = 12.0;
 #[cfg(not(target_os = "windows"))]
 pub(crate) const WINDOW_SHADOW_MARGIN: f32 = 0.0;
 pub(crate) const SEARCH_BAR_HEIGHT: f32 = 60.0;
@@ -3392,23 +3392,25 @@ impl Render for LauncherView {
                     .border_color(outer_border)
                     .rounded(px(12.))
                     .when(WINDOW_SHADOW_MARGIN > 0.0, |el| {
+                        // 收紧的贴身投影：环境光层 blur 8 / alpha 0.12，贴边层 blur 2 / alpha 0.08，
+                        // 向外扩散约 3px 即收敛，避免浅色背景上晕出一大圈灰雾。
                         let (ambient, contact) = if is_dark {
-                            (hsla(0., 0., 0., 0.60), hsla(0., 0., 0., 0.40))
+                            (hsla(0., 0., 0., 0.45), hsla(0., 0., 0., 0.30))
                         } else {
-                            (hsla(0., 0., 0., 0.20), hsla(0., 0., 0., 0.14))
+                            (hsla(0., 0., 0., 0.12), hsla(0., 0., 0., 0.08))
                         };
                         el.shadow(vec![
                             BoxShadow {
                                 color: ambient,
-                                offset: point(px(0.), px(4.)),
-                                blur_radius: px(14.),
-                                spread_radius: px(-2.),
+                                offset: point(px(0.), px(2.)),
+                                blur_radius: px(8.),
+                                spread_radius: px(-3.),
                                 inset: false,
                             },
                             BoxShadow {
                                 color: contact,
                                 offset: point(px(0.), px(1.)),
-                                blur_radius: px(3.),
+                                blur_radius: px(2.),
                                 spread_radius: px(0.),
                                 inset: false,
                             },
