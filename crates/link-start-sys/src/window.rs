@@ -83,9 +83,37 @@ mod win32_visibility {
     pub fn is_window_visible(hwnd: isize) -> bool {
         unsafe { IsWindowVisible(hwnd as *mut c_void) != 0 }
     }
+
+    /// 去除 Windows 11 顶层窗口自带的圆角与外框描边：
+    /// 本应用窗口采用透明背景 + 自绘 12px 圆角卡片，若保留系统圆角与描边会形成
+    /// 「外圈白边 + 内圈边框」的双重轮廓；旧版 Windows 不支持该属性时调用失败可忽略。
+    pub fn tune_launcher_window(hwnd: isize) {
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+            DwmSetWindowAttribute,
+        };
+
+        let hwnd = hwnd as *mut c_void;
+        let corner_preference = DWMWCP_DONOTROUND;
+        let border_color = DWMWA_COLOR_NONE;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&corner_preference as *const i32).cast(),
+                std::mem::size_of_val(&corner_preference) as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&border_color as *const u32).cast(),
+                std::mem::size_of_val(&border_color) as u32,
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 pub use win32_visibility::{
-    hide_window, is_window_visible, show_window_no_activate,
+    hide_window, is_window_visible, show_window_no_activate, tune_launcher_window,
 };

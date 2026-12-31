@@ -76,7 +76,7 @@ fn main() {
                 ThemePreference::Light => Theme::change(ThemeMode::Light, None, cx),
                 ThemePreference::Dark => Theme::change(ThemeMode::Dark, None, cx),
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 Theme::global_mut(cx).tokens.background = gpui_kit::transparent_black().into();
             }
@@ -101,10 +101,14 @@ fn main() {
                     }
                 };
 
-            // macOS 启用原生 NSVisualEffectView 毛玻璃模糊背景；Windows/Linux 保持不透明以保证兼容性
+            // macOS 启用原生 NSVisualEffectView 毛玻璃模糊背景；Windows 使用逐像素透明背景，
+            // 让窗口四角由应用自绘的 12px 圆角卡片决定，避免系统白底 + 系统圆角形成双重外框；
+            // Linux 保持不透明以保证兼容性
             #[cfg(target_os = "macos")]
             let window_background = WindowBackgroundAppearance::Blurred;
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            let window_background = WindowBackgroundAppearance::Transparent;
+            #[cfg(target_os = "linux")]
             let window_background = WindowBackgroundAppearance::Opaque;
 
             let initial_height = if hotkey_warning.is_some() {

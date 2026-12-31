@@ -10,6 +10,7 @@ LinkStart 是独立的 Rust Cargo Workspace Git 仓库（主分支 `main`，远�
 - 本仓库已配置 Git `pre-commit` / `pre-merge-commit` hook 拦截对 `main` 的直接提交和 merge commit，**严禁使用 `--no-verify` / `-n` 绕过**。
 - **严禁在主目录执行 `git reset --hard`、`git checkout -- .`、`git clean` 等破坏性操作**（主目录可能存有用户或其他 AI 的未提交改动，一律不得清理或覆盖）。
 - **严禁把 worktree 创建在 `LinkStart/` 目录内部**（会导致 `cargo check --workspace` / `cargo test`、IDE 索引与文件搜索扫描到副本代码，并污染 `target/`）。
+- **提交信息（commit message）必须使用中文**：标题与正文均用中文描述改动内容与目的，可保留必要的代码标识符、crate 名、命令等英文术语，禁止只写英文提交信息。
 
 ## 标准开发流程
 
@@ -25,7 +26,7 @@ worktree 落在与 `LinkStart/` 平级的 `../LinkStart-worktrees/<task>`，不�
 
 ### 2. 在 Worktree 内开发、验证并提交
 
-所有文件编辑、`cargo check --workspace`、`cargo test -p link-start-core`、`cargo tree -d`、`cargo build --release -p link-start-ui` 及 `git commit` 均在 `../LinkStart-worktrees/<task>` 内完成。
+所有文件编辑、`cargo check --workspace`、`cargo test -p link-start-core`、`cargo tree -d`、`cargo build --release -p link-start-ui` 及 `git commit` 均在 `../LinkStart-worktrees/<task>` 内完成。提交时 commit message 必须使用中文（如 `修复 Windows 窗口外围双重边框`）。
 
 验证命令与 `.github/workflows/ci.yml` 保持一致：
 

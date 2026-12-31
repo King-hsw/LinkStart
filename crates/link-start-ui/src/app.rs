@@ -362,6 +362,12 @@ impl LauncherView {
         // 启动时默认聚焦顶部搜索框
         window.focus(&input_state.read(cx).focus_handle(cx), cx);
 
+        // Windows 上关闭系统自带的窗口圆角与描边，统一由应用内圆角卡片绘制外轮廓
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = Self::current_hwnd(window) {
+            link_start_sys::tune_launcher_window(hwnd);
+        }
+
         let storage = Storage::default_location().ok();
         let config = storage
             .as_ref()
