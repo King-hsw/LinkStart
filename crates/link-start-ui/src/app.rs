@@ -320,8 +320,6 @@ pub struct LauncherView {
     pub(crate) editing_template_prefix: Option<String>,
     /// 已被模式徽章吞掉的查询前缀及对应模式（搜索模板 / 文件 / 正文 / 剪贴板）；输入框此后只承载查询词。
     active_chip: Option<(String, ActiveQueryMode)>,
-    /// 退格还原前缀文本时置位，跳过下一次 Change 的前缀吞取，避免裸 `cb` 立即被重吞导致删不掉。
-    skip_prefix_consume: bool,
     query_seq: u64,
     last_query_non_empty: bool,
     sync_results: Vec<SearchItem>,
@@ -460,12 +458,7 @@ impl LauncherView {
             if matches!(event, InputEvent::Change) {
                 this.clear_toast();
                 let raw = state.read(cx).value().to_string();
-                if this.skip_prefix_consume {
-                    // 退格刚还原的前缀文本：本次直接按原文刷新，不重新吞前缀
-                    this.skip_prefix_consume = false;
-                    this.refresh_results(&raw);
-                    cx.notify();
-                } else if this.active_chip.is_some() {
+                if this.active_chip.is_some() {
                     // 前缀已吞入模式徽章：输入框只承载查询词，检索时拼回 `<prefix> <词>`
                     let query = this.compose_query(&raw);
                     if query.trim().is_empty() {
@@ -615,7 +608,6 @@ impl LauncherView {
             template_url_input,
             editing_template_prefix: None,
             active_chip: None,
-            skip_prefix_consume: false,
             query_seq: 0,
             last_query_non_empty: false,
             sync_results: Vec::new(),
@@ -1903,7 +1895,6 @@ impl LauncherView {
                 {
                     // 查询词已删空：把吞进徽章的前缀还原成可编辑文本
                     if let Some((prefix, _)) = self.active_chip.take() {
-                        self.skip_prefix_consume = true;
                         self.input_state
                             .update(cx, |state, cx| state.set_value(&prefix, window, cx));
                         self.refresh_results(&prefix);
@@ -2834,15 +2825,11 @@ impl LauncherView {
 
 /// 若输入以「内置模式前缀或搜索模板前缀 + 空格」开头，返回（前缀, 对应模式, 剩余查询词）；
 /// 用于把前缀吞进模式徽章。前缀优先级与 `detect_active_mode` 一致：剪贴板 → 文件/正文 → 搜索模板。
-/// 裸输入剪贴板前缀（`cb`/`clip`/`剪贴板`，与 detect_active_mode 的精确命中一致）也直接吞入。
+/// 统一要求前缀后必须跟空格才吞入；裸前缀（如 `cb`）保留普通搜索与原有徽章提示行为。
 fn consume_prefix_chip(
     templates: &[SearchTemplate],
     raw: &str,
 ) -> Option<(String, ActiveQueryMode, String)> {
-    let trimmed = raw.trim();
-    if matches!(trimmed.to_lowercase().as_str(), "cb" | "clip" | "剪贴板") {
-        return Some((trimmed.to_string(), ActiveQueryMode::Clipboard, String::new()));
-    }
     let (first, rest) = raw.split_once(char::is_whitespace)?;
     let mode = match first.to_lowercase().as_str() {
         "cb" | "clip" | "剪贴板" => ActiveQueryMode::Clipboard,
