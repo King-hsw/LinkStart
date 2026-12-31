@@ -106,10 +106,7 @@ impl LauncherView {
 
     fn set_max_results(&mut self, max: usize, cx: &mut Context<Self>) {
         self.config.max_results = max;
-        let query = self.effective_query(cx);
-        if !query.trim().is_empty() {
-            self.refresh_results(&query);
-        }
+        self.refresh_if_active(cx);
         self.save_config_with_toast(format!("最大展示条数已设为 {max}"), cx);
     }
 
@@ -153,6 +150,7 @@ impl LauncherView {
             guard.set_max_entries(max);
         }
         self.persist_clipboard_history();
+        self.refresh_if_active(cx);
         self.save_config_with_toast(format!("剪贴板最大保留条数已设为 {max}"), cx);
     }
 
@@ -161,6 +159,7 @@ impl LauncherView {
             guard.clear();
         }
         self.persist_clipboard_history();
+        self.refresh_if_active(cx);
         self.confirm_reset_config = false;
         self.set_toast("已清空全部剪贴板历史", cx);
         cx.notify();
@@ -306,10 +305,7 @@ impl LauncherView {
     /// 搜索模板变更后立即重建 Provider 索引并刷新当前输入结果，无需手动 reload。
     fn apply_search_templates_changed(&mut self, cx: &mut Context<Self>) {
         self.re_register_all_providers();
-        let query = self.effective_query(cx);
-        if !query.trim().is_empty() {
-            self.refresh_results(&query);
-        }
+        self.refresh_if_active(cx);
         cx.notify();
     }
 
@@ -532,10 +528,7 @@ impl LauncherView {
         self.ensure_clipboard_watcher_started(cx);
         self.re_register_all_providers();
         self.file_search.reload_config(&self.config);
-        let query = self.effective_query(cx);
-        if !query.trim().is_empty() {
-            self.refresh_results(&query);
-        }
+        self.refresh_if_active(cx);
         self.save_config_with_toast("已恢复全部默认设置并写入 config.json", cx);
     }
 

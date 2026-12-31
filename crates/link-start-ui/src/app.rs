@@ -578,10 +578,7 @@ impl LauncherView {
                 let _ = this.update(cx, |view, cx| {
                     view.engine.update_provider_items(APPS_PROVIDER_ID, apps);
                     view.is_scanning = false;
-                    let query = view.effective_query(cx);
-                    if !query.trim().is_empty() {
-                        view.refresh_results(&query);
-                    }
+                    view.refresh_if_active(cx);
                     cx.notify();
                 });
             }
@@ -814,8 +811,8 @@ impl LauncherView {
             ViewMode::Settings(_) => SETTINGS_WINDOW_HEIGHT,
             ViewMode::RecordingHotkey { .. } => HOTKEY_WINDOW_HEIGHT,
             ViewMode::Search => {
-                let has_query = self.has_active_query(cx);
-                if !has_query {
+                let show_dropdown = self.should_show_search_dropdown(cx);
+                if !show_dropdown {
                     if self.status_toast.is_some() {
                         COMPACT_TOAST_HEIGHT
                     } else {
@@ -993,9 +990,9 @@ impl LauncherView {
                         .unwrap_or(false);
                     if changed {
                         view.persist_clipboard_history();
-                        let query = view.effective_query(cx);
-                        if !query.trim().is_empty() {
-                            view.refresh_results(&query);
+                        if view.refresh_if_active(cx)
+                            || view.view_mode == ViewMode::Settings(SettingsTab::General)
+                        {
                             cx.notify();
                         }
                     }
@@ -1103,9 +1100,32 @@ impl LauncherView {
         }
     }
 
-    /// 徽章激活（已吞前缀）或已有查询词时为真；用于前缀命中瞬间立即显示模式徽章与下拉区。
-    fn has_active_query(&self, cx: &Context<Self>) -> bool {
+    /// 徽章激活（已吞前缀）或已有查询词时为真；用于前缀命中瞬间立即显示模式徽章、清空按钮与 Esc 退回逻辑。
+    pub(crate) fn has_active_query(&self, cx: &Context<Self>) -> bool {
         self.active_chip.is_some() || !self.input_state.read(cx).value().trim().is_empty()
+    }
+
+    /// 搜索结果下拉区是否应展开：
+    /// - 剪贴板模式（`cb `）：即使关键词为空也立即展开并列出全部历史；
+    /// - 其他模式徽章（`f ` / `g ` / 网页搜索模板）：先在搜索栏展示模式徽章，待输入关键词后再展开下拉区，
+    ///   避免刚按空格吞入徽章就弹出空结果提示或引起窗口高度跳动；
+    /// - 普通模式：输入框非空即展开。
+    fn should_show_search_dropdown(&self, cx: &Context<Self>) -> bool {
+        let raw_non_empty = !self.input_state.read(cx).value().trim().is_empty();
+        match &self.active_chip {
+            Some((_, ActiveQueryMode::Clipboard)) => true,
+            Some(_) | None => raw_non_empty,
+        }
+    }
+
+    /// 若当前存在激活的搜索词或模式徽章（含 `cb ` 空关键词浏览），立即刷新结果列表并返回 `true`。
+    pub(crate) fn refresh_if_active(&mut self, cx: &Context<Self>) -> bool {
+        if !self.has_active_query(cx) {
+            return false;
+        }
+        let query = self.effective_query(cx);
+        self.refresh_results(&query);
+        true
     }
 
     /// 供结果刷新与模式判定使用的实际查询词（含被徽章吞掉的前缀）。
@@ -1577,10 +1597,7 @@ impl LauncherView {
                     view.engine.update_provider_items(APPS_PROVIDER_ID, apps);
                     view.is_scanning = false;
                     view.set_toast(format!("已刷新 {count} 个本机应用"), cx);
-                    let query = view.effective_query(cx);
-                    if !query.trim().is_empty() {
-                        view.refresh_results(&query);
-                    }
+                    view.refresh_if_active(cx);
                     cx.notify();
                 });
             }
@@ -1624,10 +1641,7 @@ impl LauncherView {
             None => "已热重载配置、主题、快捷键、文件索引与外部插件".to_string(),
         };
         self.set_toast(msg, cx);
-        let query = self.effective_query(cx);
-        if !query.trim().is_empty() {
-            self.refresh_results(&query);
-        }
+        self.refresh_if_active(cx);
         cx.notify();
     }
 
@@ -2110,8 +2124,7 @@ impl LauncherView {
                 cx.stop_propagation();
             }
             ("escape", false) => {
-                let current = self.input_state.read(cx).value().to_string();
-                if current.is_empty() {
+                if !self.has_active_query(cx) {
                     self.hide_window(window, cx);
                 } else {
                     self.reset_and_focus(window, cx);
@@ -2735,61 +2748,154 @@ impl LauncherView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let trimmed = query.trim().to_string();
-        let file_query_preview = format!("f {trimmed}");
-        let grep_query_preview = format!("g {trimmed}");
-        let already_prefixed = trimmed
-            .split_once(char::is_whitespace)
-            .is_some_and(|(p, _)| {
-                matches!(
-                    p.to_lowercase().as_str(),
-                    "f" | "file" | "文件" | "g" | "grep" | "内容" | "cb" | "clip" | "剪贴板"
-                )
-            });
+        let raw_trimmed = self.input_state.read(cx).value().trim().to_string();
+        let active_chip_mode = self.active_chip.as_ref().map(|(_, mode)| mode);
 
         let headline: SharedString = if self.is_file_searching {
-            "正在高速检索本地文件…".into()
-        } else if self.is_scanning {
+            match active_chip_mode {
+                Some(ActiveQueryMode::Content) => "正在高速检索文件内容…".into(),
+                _ => "正在高速检索本地文件…".into(),
+            }
+        } else if self.is_scanning && active_chip_mode.is_none() {
             "正在后台索引本机应用…".into()
         } else {
-            format!("未找到与 “{trimmed}” 匹配的应用、文件或命令").into()
+            match active_chip_mode {
+                Some(ActiveQueryMode::Clipboard) => {
+                    if raw_trimmed.is_empty() {
+                        "暂无剪贴板历史记录 · 复制文本后将自动记录".into()
+                    } else {
+                        format!("剪贴板历史中未找到与 “{raw_trimmed}” 匹配的记录").into()
+                    }
+                }
+                Some(ActiveQueryMode::File) => {
+                    if raw_trimmed.is_empty() {
+                        "输入文件名或修饰符（如 ext:pdf、in:docs）开始检索".into()
+                    } else {
+                        format!("未找到与 “{raw_trimmed}” 匹配的本地文件").into()
+                    }
+                }
+                Some(ActiveQueryMode::Content) => {
+                    if raw_trimmed.is_empty() {
+                        "输入正文关键词开始全文检索（可搭配 ext: / in: 过滤）".into()
+                    } else if FileQuery::parse(&trimmed, false).is_none() {
+                        "请输入要检索的正文关键词（仅修饰符暂不触发扫描）".into()
+                    } else {
+                        format!("未在文件内容中找到与 “{raw_trimmed}” 匹配的记录").into()
+                    }
+                }
+                Some(ActiveQueryMode::WebSearch(name)) => {
+                    format!("输入关键词以使用 {name} 搜索").into()
+                }
+                _ => format!("未找到与 “{trimmed}” 匹配的应用、文件或命令").into(),
+            }
         };
 
         let mut quick_chips: Vec<AnyElement> = Vec::new();
-        if !self.is_file_searching && !already_prefixed && !trimmed.is_empty() {
-            let f_val = file_query_preview.clone();
-            quick_chips.push(
-                Self::empty_action_chip(
-                    "empty-try-file",
-                    IconName::Folder,
-                    format!("搜文件名：{file_query_preview}"),
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.apply_quick_query(f_val.clone(), window, cx);
-                }))
-                .into_any_element(),
-            );
-            let g_val = grep_query_preview.clone();
-            quick_chips.push(
-                Self::empty_action_chip(
-                    "empty-try-grep",
-                    IconName::FileText,
-                    format!("搜正文：{grep_query_preview}"),
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.apply_quick_query(g_val.clone(), window, cx);
-                }))
-                .into_any_element(),
-            );
+        match active_chip_mode {
+            Some(ActiveQueryMode::Clipboard) => {
+                if !raw_trimmed.is_empty() {
+                    quick_chips.push(
+                        Self::empty_action_chip(
+                            "empty-cb-show-all",
+                            IconName::Copy,
+                            "查看全部剪贴板历史",
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_quick_query("cb ", window, cx);
+                        }))
+                        .into_any_element(),
+                    );
+                }
+            }
+            Some(ActiveQueryMode::File) => {
+                if !self.is_file_searching && !raw_trimmed.is_empty() {
+                    let g_val = format!("g {raw_trimmed}");
+                    quick_chips.push(
+                        Self::empty_action_chip(
+                            "empty-try-grep",
+                            IconName::FileText,
+                            format!("改搜正文：{g_val}"),
+                            palette,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_quick_query(g_val.clone(), window, cx);
+                        }))
+                        .into_any_element(),
+                    );
+                }
+            }
+            Some(ActiveQueryMode::Content) => {
+                if !self.is_file_searching && !raw_trimmed.is_empty() {
+                    let f_val = format!("f {raw_trimmed}");
+                    quick_chips.push(
+                        Self::empty_action_chip(
+                            "empty-try-file",
+                            IconName::Folder,
+                            format!("改搜文件名：{f_val}"),
+                            palette,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_quick_query(f_val.clone(), window, cx);
+                        }))
+                        .into_any_element(),
+                    );
+                }
+            }
+            Some(ActiveQueryMode::WebSearch(_)) => {}
+            _ => {
+                let already_prefixed = trimmed.split_once(char::is_whitespace).is_some_and(
+                    |(p, _)| {
+                        matches!(
+                            p.to_lowercase().as_str(),
+                            "f" | "file" | "文件" | "g" | "grep" | "内容" | "cb" | "clip" | "剪贴板"
+                        )
+                    },
+                );
+                if !self.is_file_searching && !already_prefixed && !trimmed.is_empty() {
+                    let file_query_preview = format!("f {trimmed}");
+                    let f_val = file_query_preview.clone();
+                    quick_chips.push(
+                        Self::empty_action_chip(
+                            "empty-try-file",
+                            IconName::Folder,
+                            format!("搜文件名：{file_query_preview}"),
+                            palette,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_quick_query(f_val.clone(), window, cx);
+                        }))
+                        .into_any_element(),
+                    );
+                    let grep_query_preview = format!("g {trimmed}");
+                    let g_val = grep_query_preview.clone();
+                    quick_chips.push(
+                        Self::empty_action_chip(
+                            "empty-try-grep",
+                            IconName::FileText,
+                            format!("搜正文：{grep_query_preview}"),
+                            palette,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_quick_query(g_val.clone(), window, cx);
+                        }))
+                        .into_any_element(),
+                    );
+                }
+                quick_chips.push(
+                    Self::empty_action_chip(
+                        "empty-try-cb",
+                        IconName::Copy,
+                        "剪贴板历史 (cb)",
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_quick_query("cb ", window, cx);
+                    }))
+                    .into_any_element(),
+                );
+            }
         }
-        quick_chips.push(
-            Self::empty_action_chip("empty-try-cb", IconName::Copy, "剪贴板历史 (cb)", palette)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.apply_quick_query("cb ", window, cx);
-                }))
-                .into_any_element(),
-        );
         quick_chips.push(
             Self::empty_action_chip("empty-open-settings", IconName::Settings, "偏好设置", palette)
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2947,14 +3053,15 @@ impl Render for LauncherView {
             None => self.detect_active_mode(&current_query),
         };
 
-        // 搜索模式下仅在用户输入非空内容时展示下拉结果区；收起弹簧期间平滑淡出末帧快照
-        let show_search_dropdown = self.view_mode == ViewMode::Search && has_query;
+        // 搜索模式下在剪贴板徽章激活或输入非空时展示下拉结果区；收起弹簧期间平滑淡出末帧快照
+        let show_search_dropdown =
+            self.view_mode == ViewMode::Search && self.should_show_search_dropdown(cx);
         let show_closing_drawer = self.view_mode == ViewMode::Search
-            && !has_query
+            && !show_search_dropdown
             && !self.closing_results.is_empty()
             && self.window_height_spring.position > COMPACT_HEIGHT + 8.0;
         let show_compact_toast = self.view_mode == ViewMode::Search
-            && !has_query
+            && !show_search_dropdown
             && !show_closing_drawer
             && self.status_toast.is_some();
         let show_full_footer = match self.view_mode {
