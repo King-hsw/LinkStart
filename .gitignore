@@ -5,3 +5,5 @@ Cargo.lock
 .idea/
 .vscode/
 /.openidea/
+/.workbuddy/memory/
+CODEBUDDY.md

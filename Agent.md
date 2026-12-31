@@ -69,6 +69,24 @@ git merge --ff-only ai/<task>
 git worktree remove ../LinkStart-worktrees/<task> && git branch -d ai/<task>
 ```
 
+## 构建与验证约定（强制）
+
+为避免 AI 在开发迭代中反复执行耗时的 release 构建，统一按以下策略选择命令：
+
+| 场景 | 命令 | 说明 |
+|---|---|---|
+| 改完代码验证语法/类型 | `cargo check --workspace` | 秒级（增量下），不产出二进制，默认首选 |
+| 需要看 warning 质量 | `cargo clippy --workspace` | 仅在检查 lint 问题时使用 |
+| 实际运行调试 | `cargo run -p <crate>` | debug 模式，不开启优化 |
+| 最终交付 / 性能验证 | `cargo build --release -p <crate>` | 仅在任务收尾、合并回 main 前执行**一次** |
+
+规则：
+
+- **开发迭代过程中严禁反复执行 `cargo build --release`**；release 构建只允许在每个任务收尾时执行一次（与 CI 验证对齐）。
+- 优先用 `cargo check` 验证改动，能不跑 `cargo run` 就不跑；需要真实运行验证时才用 debug 模式运行。
+- 尽量避免在任务中途修改 `Cargo.toml` 依赖版本（会触发全量重编）；如必须修改，一次性完成所有依赖调整后再继续开发。
+- 排查增量编译异常变慢时，先检查是否误改了 workspace 级配置（`Cargo.toml`、`rust-toolchain` 等），而不是盲目清空 `target/`。
+
 ## Git Hook 拦截说明
 
 本仓库的本地 `.git/hooks/pre-commit` 与 `.git/hooks/pre-merge-commit` 负责强制拦截：
