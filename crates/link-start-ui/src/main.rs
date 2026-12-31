@@ -6,6 +6,7 @@ mod settings;
 
 use app::{
     COMPACT_HEIGHT, COMPACT_TOAST_HEIGHT, LAUNCHER_WIDTH, LauncherView, MAX_DROPDOWN_WINDOW_HEIGHT,
+    WINDOW_SHADOW_MARGIN,
 };
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
@@ -17,26 +18,37 @@ use link_start_sys::{HotkeyManager, Storage, SystemEvent, ThemePreference};
 /// 将启动器定位在主屏幕水平居中、垂直偏上的黄金视觉区（类似 Spotlight / Raycast），
 /// 这样展开下拉结果时窗口恰好落在视觉中心，顶部搜索栏始终锚定不跳动。
 fn initial_launcher_bounds(initial_height: f32, cx: &App) -> WindowBounds {
-    let target_size = size(px(LAUNCHER_WIDTH), px(initial_height));
+    // `initial_height` 为卡片内容高度；窗口实际尺寸额外包含四周投影透明留白（仅 Windows 非 0）。
+    // 窗口原点向左上偏移同样的留白，保持卡片本身的位置与视觉口径不变。
+    let margin = px(WINDOW_SHADOW_MARGIN);
+    let card_size = size(px(LAUNCHER_WIDTH), px(initial_height));
     let bounds = cx
         .primary_display()
         .map(|display| {
             let visible = display.visible_bounds();
-            let clamped_width = target_size.width.min(visible.size.width);
-            let clamped_height = target_size.height.min(visible.size.height);
-            let origin_x = visible.origin.x + ((visible.size.width - clamped_width) * 0.5).max(px(0.));
+            let max_card_width = (visible.size.width - margin * 2.0).max(px(1.));
+            let max_card_height = (visible.size.height - margin * 2.0).max(px(1.));
+            let card_width = card_size.width.min(max_card_width);
+            let card_height = card_size.height.min(max_card_height);
+            let origin_x =
+                visible.origin.x + ((visible.size.width - card_width) * 0.5).max(px(0.));
             let top_offset =
                 ((visible.size.height - px(MAX_DROPDOWN_WINDOW_HEIGHT)) * 0.34).max(px(72.));
-            let origin_y = (visible.origin.y + top_offset)
-                .min((visible.origin.y + visible.size.height - clamped_height).max(visible.origin.y));
+            let origin_y = (visible.origin.y + top_offset).min(
+                (visible.origin.y + visible.size.height - card_height - margin)
+                    .max(visible.origin.y + margin),
+            );
             Bounds {
-                origin: point(origin_x, origin_y),
-                size: size(clamped_width, clamped_height),
+                origin: point(origin_x - margin, origin_y - margin),
+                size: size(card_width + margin * 2.0, card_height + margin * 2.0),
             }
         })
         .unwrap_or_else(|| Bounds {
             origin: point(px(300.), px(160.)),
-            size: target_size,
+            size: size(
+                card_size.width + margin * 2.0,
+                card_size.height + margin * 2.0,
+            ),
         });
     WindowBounds::Windowed(bounds)
 }

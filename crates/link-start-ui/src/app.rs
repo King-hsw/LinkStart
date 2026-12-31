@@ -4,11 +4,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
-    Point, Render, RetainAllImageCache, Rgba, ScrollStrategy, SharedString, SpringConfig,
+    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, Entity, FocusHandle, Focusable,
+    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Pixels, Point, Render, RetainAllImageCache, Rgba, ScrollStrategy, SharedString, SpringConfig,
     SpringState, Subscription, UniformListScrollHandle, Window, WindowAppearance, WindowControlArea,
-    div, ease_out_quint, img, pulsating_between, px, rgba, transparent_black, uniform_list,
+    div, ease_out_quint, hsla, img, point, pulsating_between, px, rgba, transparent_black,
+    uniform_list,
 };
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::size;
@@ -34,6 +35,12 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 pub(crate) const LAUNCHER_WIDTH: f32 = 680.0;
+/// 悬浮窗投影预留的透明边距（逻辑像素）：窗口实际尺寸 = 卡片尺寸 + 2 × 该值。
+/// 仅 Windows 启用（窗口逐像素透明且无系统投影）；macOS 由系统提供窗口阴影，Linux 保持不透明窗口。
+#[cfg(target_os = "windows")]
+pub(crate) const WINDOW_SHADOW_MARGIN: f32 = 18.0;
+#[cfg(not(target_os = "windows"))]
+pub(crate) const WINDOW_SHADOW_MARGIN: f32 = 0.0;
 pub(crate) const SEARCH_BAR_HEIGHT: f32 = 60.0;
 /// 仅包含搜索栏（含上下 1px 边框）的紧凑高度：打开程序时不展示下拉框。
 pub(crate) const COMPACT_HEIGHT: f32 = 62.0;
@@ -880,6 +887,9 @@ impl LauncherView {
         cx: &mut Context<Self>,
     ) {
         let clamped_h = height.max(COMPACT_HEIGHT).round();
+        // 窗口尺寸在卡片内容尺寸基础上加上四周投影留白；窗口原点不动，卡片顶边保持锚定。
+        let window_width = LAUNCHER_WIDTH + WINDOW_SHADOW_MARGIN * 2.0;
+        let window_height = clamped_h + WINDOW_SHADOW_MARGIN * 2.0;
 
         #[cfg(target_os = "macos")]
         {
@@ -890,8 +900,8 @@ impl LauncherView {
                 cx.foreground_executor()
                     .spawn(async move {
                         top_win.set_content_size_top_anchored(
-                            f64::from(LAUNCHER_WIDTH),
-                            f64::from(clamped_h),
+                            f64::from(window_width),
+                            f64::from(window_height),
                         );
                     })
                     .detach();
@@ -903,7 +913,7 @@ impl LauncherView {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = cx;
-            window.resize(size(px(LAUNCHER_WIDTH), px(clamped_h)));
+            window.resize(size(px(window_width), px(window_height)));
         }
     }
 
@@ -3282,27 +3292,57 @@ impl Render for LauncherView {
             palette.outer_border
         };
 
+        // 窗口四周留出透明留白，让圆角卡片外侧能画出柔和投影（浅色背景下也保持清晰轮廓）。
         div()
             .id("link-start-root")
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(palette.surface)
-            .text_color(cx.theme().foreground)
-            .border_1()
-            .border_color(outer_border)
-            .rounded(px(12.))
-            .overflow_hidden()
-            .child(header_el)
-            .children(body_el)
-            .children(footer_el)
-            .with_animation(
-                ("launcher-entrance", self.show_epoch as usize),
-                Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-                |el, t| el.opacity(0.65 + 0.35 * t),
+            .p(px(WINDOW_SHADOW_MARGIN))
+            .child(
+                div()
+                    .id("link-start-card")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(palette.surface)
+                    .text_color(cx.theme().foreground)
+                    .border_1()
+                    .border_color(outer_border)
+                    .rounded(px(12.))
+                    .when(WINDOW_SHADOW_MARGIN > 0.0, |el| {
+                        let (ambient, contact) = if is_dark {
+                            (hsla(0., 0., 0., 0.60), hsla(0., 0., 0., 0.40))
+                        } else {
+                            (hsla(0., 0., 0., 0.20), hsla(0., 0., 0., 0.14))
+                        };
+                        el.shadow(vec![
+                            BoxShadow {
+                                color: ambient,
+                                offset: point(px(0.), px(4.)),
+                                blur_radius: px(14.),
+                                spread_radius: px(-2.),
+                                inset: false,
+                            },
+                            BoxShadow {
+                                color: contact,
+                                offset: point(px(0.), px(1.)),
+                                blur_radius: px(3.),
+                                spread_radius: px(0.),
+                                inset: false,
+                            },
+                        ])
+                    })
+                    .overflow_hidden()
+                    .child(header_el)
+                    .children(body_el)
+                    .children(footer_el)
+                    .with_animation(
+                        ("launcher-entrance", self.show_epoch as usize),
+                        Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(0.65 + 0.35 * t),
+                    ),
             )
     }
 }
