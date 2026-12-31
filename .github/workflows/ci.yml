@@ -42,3 +42,52 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release -p link-start-ui
+
+      - name: Package macOS app and dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          APP="LinkStart.app"
+          mkdir -p "$APP/Contents/MacOS"
+          cp target/release/link-start "$APP/Contents/MacOS/link-start"
+          cat > "$APP/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Link Start</string>
+            <key>CFBundleDisplayName</key><string>Link Start</string>
+            <key>CFBundleIdentifier</key><string>com.linkstart.app</string>
+            <key>CFBundleExecutable</key><string>link-start</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>CFBundleVersion</key><string>0.1.0</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>LSUIElement</key><true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - "$APP"
+          hdiutil create -volname "Link Start" -srcfolder "$APP" -ov -format UDZO "LinkStart-macos-$(uname -m).dmg"
+
+      - name: Package Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/release/link-start.exe -DestinationPath "LinkStart-windows-${{ runner.arch }}.zip"
+
+      - name: Package Linux tar.gz
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          tar -czf "LinkStart-linux-$(uname -m).tar.gz" -C target/release link-start
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: link-start-${{ matrix.os }}
+          path: |
+            LinkStart-*.dmg
+            LinkStart-*.zip
+            LinkStart-*.tar.gz
+          if-no-files-found: error
