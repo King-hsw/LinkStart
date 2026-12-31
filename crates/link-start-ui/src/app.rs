@@ -16,8 +16,8 @@ use gpui_kit::size;
 use link_start_core::{
     Action, BuiltinCommandsProvider, CalculatorProvider, ClipboardHistory,
     ClipboardHistoryProvider, CustomCommandsProvider, DevToolsProvider, FileQuery, FileQueryMode,
-    IconSource, InternalAction, SearchEngine, SearchItem, WebSearchProvider, detect_url,
-    sanitize_url_for_open,
+    IconSource, InternalAction, SearchEngine, SearchItem, SearchTemplate, WebSearchProvider,
+    detect_url, sanitize_url_for_open,
 };
 use link_start_sys::scanner::APPS_PROVIDER_ID;
 #[cfg(target_os = "macos")]
@@ -318,6 +318,8 @@ pub struct LauncherView {
     pub(crate) template_name_input: Entity<InputState>,
     pub(crate) template_url_input: Entity<InputState>,
     pub(crate) editing_template_prefix: Option<String>,
+    /// 已被「搜索 · 名称」徽章吞掉的快捷搜索模板前缀；输入框此后只承载查询词。
+    active_search_prefix: Option<String>,
     query_seq: u64,
     last_query_non_empty: bool,
     sync_results: Vec<SearchItem>,
@@ -449,14 +451,40 @@ impl LauncherView {
             FileIndexStatus::Disabled
         };
 
-        let input_sub = cx.subscribe_in(&input_state, window, |this, state, event, _window, cx| {
+        let input_sub = cx.subscribe_in(&input_state, window, |this, state, event, window, cx| {
             // 注意：单行 InputState::enter 会调用 cx.propagate() 并排队发射 PressEnter，
             // 若在此处和 handle_key_down 同时响应回车，会导致同一按键执行两次（第二次会误打开重置后的首项）。
             // 因此 Enter 与 Cmd/Ctrl+Enter 统一由 handle_key_down 唯一处理。
             if matches!(event, InputEvent::Change) {
                 this.clear_toast();
-                let query = state.read(cx).value().to_string();
-                this.refresh_results(&query);
+                let raw = state.read(cx).value().to_string();
+                if this.active_search_prefix.is_some() {
+                    // 前缀已吞入模式徽章：输入框只承载查询词，检索时拼回 `<prefix> <词>`
+                    let query = this.compose_query(&raw);
+                    if query.trim().is_empty() {
+                        this.refresh_results("");
+                    } else {
+                        this.refresh_results(&query);
+                    }
+                } else if !state.read(cx).is_composing() {
+                    if let Some((prefix, rest)) =
+                        consume_search_template_prefix(&this.config.search_templates, &raw)
+                    {
+                        // 命中模板前缀：吞掉 `<prefix> `，输入框只保留查询词（退格到空可还原前缀）
+                        this.active_search_prefix = Some(prefix);
+                        state.update(cx, |input, cx| input.set_value(&rest, window, cx));
+                        let query = this.compose_query(&rest);
+                        if query.trim().is_empty() {
+                            this.refresh_results("");
+                        } else {
+                            this.refresh_results(&query);
+                        }
+                    } else {
+                        this.refresh_results(&raw);
+                    }
+                } else {
+                    this.refresh_results(&raw);
+                }
                 cx.notify();
             }
         });
@@ -505,7 +533,7 @@ impl LauncherView {
                             && !matches!(view.file_index_status, FileIndexStatus::Ready { .. });
                         view.file_index_status = status;
                         if became_ready {
-                            let query = view.input_state.read(cx).value().to_string();
+                            let query = view.effective_query(cx);
                             if !query.trim().is_empty()
                                 && FileQuery::parse(
                                     &query,
@@ -545,7 +573,7 @@ impl LauncherView {
                 let _ = this.update(cx, |view, cx| {
                     view.engine.update_provider_items(APPS_PROVIDER_ID, apps);
                     view.is_scanning = false;
-                    let query = view.input_state.read(cx).value().to_string();
+                    let query = view.effective_query(cx);
                     if !query.trim().is_empty() {
                         view.refresh_results(&query);
                     }
@@ -579,6 +607,7 @@ impl LauncherView {
             template_name_input,
             template_url_input,
             editing_template_prefix: None,
+            active_search_prefix: None,
             query_seq: 0,
             last_query_non_empty: false,
             sync_results: Vec::new(),
@@ -758,7 +787,7 @@ impl LauncherView {
             ViewMode::Settings(_) => SETTINGS_WINDOW_HEIGHT,
             ViewMode::RecordingHotkey { .. } => HOTKEY_WINDOW_HEIGHT,
             ViewMode::Search => {
-                let has_query = !self.input_state.read(cx).value().trim().is_empty();
+                let has_query = !self.effective_query(cx).trim().is_empty();
                 if !has_query {
                     if self.status_toast.is_some() {
                         COMPACT_TOAST_HEIGHT
@@ -937,7 +966,7 @@ impl LauncherView {
                         .unwrap_or(false);
                     if changed {
                         view.persist_clipboard_history();
-                        let query = view.input_state.read(cx).value().to_string();
+                        let query = view.effective_query(cx);
                         if !query.trim().is_empty() {
                             view.refresh_results(&query);
                             cx.notify();
@@ -1032,10 +1061,25 @@ impl LauncherView {
     /// 重置搜索输入、清零结果并重新聚焦输入框。
     pub fn reset_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_toast();
+        self.active_search_prefix = None;
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.refresh_results("");
         window.focus(&self.input_state.read(cx).focus_handle(cx), cx);
+    }
+
+    /// 组合被模式徽章吞掉的搜索模板前缀：`active_search_prefix` 存在且输入非空时拼回 `<prefix> <词>`。
+    pub(crate) fn compose_query(&self, raw: &str) -> String {
+        match &self.active_search_prefix {
+            Some(prefix) if !raw.trim().is_empty() => format!("{prefix} {raw}"),
+            _ => raw.to_string(),
+        }
+    }
+
+    /// 供结果刷新与模式判定使用的实际查询词（含被徽章吞掉的前缀）。
+    pub(crate) fn effective_query(&self, cx: &Context<Self>) -> String {
+        let raw = self.input_state.read(cx).value().to_string();
+        self.compose_query(&raw)
     }
 
     /// 以编程方式填充搜索词（用于空状态快捷建议按钮），立即触发检索并聚焦输入框。
@@ -1047,8 +1091,18 @@ impl LauncherView {
     ) {
         let query = text.into();
         self.clear_toast();
-        self.input_state
-            .update(cx, |state, cx| state.set_value(query.clone(), window, cx));
+        self.active_search_prefix = None;
+        // 快捷建议同样可能携带 `<prefix> <词>`：命中模板时把前缀吞进模式徽章
+        if let Some((prefix, rest)) =
+            consume_search_template_prefix(&self.config.search_templates, &query)
+        {
+            self.active_search_prefix = Some(prefix);
+            self.input_state
+                .update(cx, |state, cx| state.set_value(rest, window, cx));
+        } else {
+            self.input_state
+                .update(cx, |state, cx| state.set_value(query.clone(), window, cx));
+        }
         self.refresh_results(&query);
         window.focus(&self.input_state.read(cx).focus_handle(cx), cx);
         cx.notify();
@@ -1063,6 +1117,7 @@ impl LauncherView {
         self.is_hidden = true;
         self.clear_toast();
         self.closing_results.clear();
+        self.active_search_prefix = None;
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.refresh_results("");
@@ -1457,7 +1512,7 @@ impl LauncherView {
                     view.engine.update_provider_items(APPS_PROVIDER_ID, apps);
                     view.is_scanning = false;
                     view.set_toast(format!("已刷新 {count} 个本机应用"), cx);
-                    let query = view.input_state.read(cx).value().to_string();
+                    let query = view.effective_query(cx);
                     if !query.trim().is_empty() {
                         view.refresh_results(&query);
                     }
@@ -1504,7 +1559,7 @@ impl LauncherView {
             None => "已热重载配置、主题、快捷键、文件索引与外部插件".to_string(),
         };
         self.set_toast(msg, cx);
-        let query = self.input_state.read(cx).value().to_string();
+        let query = self.effective_query(cx);
         if !query.trim().is_empty() {
             self.refresh_results(&query);
         }
@@ -1625,7 +1680,7 @@ impl LauncherView {
                     }
                     self.persist_clipboard_history();
                     self.set_toast("已清空剪贴板历史", cx);
-                    let query = self.input_state.read(cx).value().to_string();
+                    let query = self.effective_query(cx);
                     self.refresh_results(&query);
                     should_hide = false;
                 }
@@ -1798,7 +1853,7 @@ impl LauncherView {
     fn handle_capture_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.view_mode != ViewMode::Search {
@@ -1828,6 +1883,19 @@ impl LauncherView {
 
         if !cmd && !ctrl && !alt {
             match key {
+                "backspace"
+                    if self.active_search_prefix.is_some()
+                        && self.input_state.read(cx).value().is_empty()
+                        && !self.input_state.read(cx).is_composing() =>
+                {
+                    // 查询词已删空：把吞进徽章的前缀还原成可编辑文本
+                    if let Some(prefix) = self.active_search_prefix.take() {
+                        self.input_state
+                            .update(cx, |state, cx| state.set_value(&prefix, window, cx));
+                        self.refresh_results(&prefix);
+                    }
+                    cx.stop_propagation();
+                }
                 "pageup" if !self.results.is_empty() => {
                     self.move_selection(-5, false, cx);
                     cx.stop_propagation();
@@ -2750,6 +2818,18 @@ impl LauncherView {
     }
 }
 
+/// 若输入以「搜索模板前缀 + 空格」开头，返回（前缀, 剩余查询词）；用于把前缀吞进模式徽章。
+fn consume_search_template_prefix(
+    templates: &[SearchTemplate],
+    raw: &str,
+) -> Option<(String, String)> {
+    let (first, rest) = raw.split_once(char::is_whitespace)?;
+    templates
+        .iter()
+        .find(|t| t.prefix.eq_ignore_ascii_case(first))
+        .map(|t| (t.prefix.clone(), rest.trim().to_string()))
+}
+
 impl Focusable for LauncherView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -2764,7 +2844,7 @@ impl Render for LauncherView {
         let is_dark = resolve_theme_mode(self.config.theme, window.appearance()).is_dark();
         let palette = UiPalette::for_mode(is_dark);
 
-        let current_query = self.input_state.read(cx).value().to_string();
+        let current_query = self.effective_query(cx);
         let has_query = !current_query.trim().is_empty();
         let is_input_focused = self.input_state.read(cx).focus_handle(cx).is_focused(window);
         let active_mode = self.detect_active_mode(&current_query);

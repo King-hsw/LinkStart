@@ -306,7 +306,7 @@ impl LauncherView {
     /// 搜索模板变更后立即重建 Provider 索引并刷新当前输入结果，无需手动 reload。
     fn apply_search_templates_changed(&mut self, cx: &mut Context<Self>) {
         self.re_register_all_providers();
-        let query = self.input_state.read(cx).value().to_string();
+        let query = self.effective_query(cx);
         if !query.trim().is_empty() {
             self.refresh_results(&query);
         }
