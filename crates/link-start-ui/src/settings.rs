@@ -587,7 +587,7 @@ impl LauncherView {
         self.save_config_with_toast("已恢复全部默认设置并写入 config.json", cx);
     }
 
-    /// 顶部设置标题栏（标题 + 三个分组标签 + 返回搜索按钮）。
+    /// 顶部设置标题栏（标题 + 四个分组标签 + 返回搜索按钮）。
     pub(crate) fn render_settings_header(
         &self,
         active_tab: SettingsTab,
@@ -877,7 +877,7 @@ impl LauncherView {
                 Self::section_card(palette)
                     .child(Self::setting_row(
                         "剪贴板历史记录",
-                        format!("后台记录复制过的文本，输入 cb 可检索（当前 {clip_count} 条）"),
+                        format!("后台记录复制过的文本，输入 cb + 空格可检索（当前 {clip_count} 条）"),
                         palette,
                         Self::toggle_switch(
                             "toggle-clipboard",

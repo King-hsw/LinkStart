@@ -224,7 +224,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     };
 
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.chunks_exact(4) {
+    for chunk in cleaned.as_chunks::<4>().0 {
         let v0 = decode_val(chunk[0])?;
         let v1 = decode_val(chunk[1])?;
         out.push((v0 << 2) | (v1 >> 4));

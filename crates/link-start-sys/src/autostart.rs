@@ -22,6 +22,7 @@ const MACOS_LAUNCH_AGENT_LABEL: &str = "com.linkstart.launcher";
 /// 剥离 Windows `std::fs::canonicalize` 产出的 `\\?\` 扩展路径前缀：
 /// - `\\?\UNC\server\share\...` -> `\\server\share\...`
 /// - `\\?\C:\...` -> `C:\...`
+///
 /// 普通路径或非 UTF-8 路径原样返回，避免写入注册表 `Run` 项后系统无法正确识别路径或图标。
 pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     let Some(raw) = path.to_str() else {

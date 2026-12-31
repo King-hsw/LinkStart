@@ -437,6 +437,7 @@ mod tests {
     /// 冒烟测试：copy -> read 回环，验证 Win32 实现真实可用。
     #[cfg(target_os = "windows")]
     #[test]
+    #[ignore = "会真实覆盖当前系统剪贴板且可能受并发占用影响，仅手动验证时运行"]
     fn copy_read_roundtrip() {
         let text = "LinkStart 剪贴板冒烟测试 round-trip";
         Clipboard::copy_text(text).expect("copy_text 应成功");

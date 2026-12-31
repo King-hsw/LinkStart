@@ -401,10 +401,7 @@ fn strip_matching_wrappers(mut s: &str) -> &str {
 }
 
 fn trim_trailing_url_punctuation(mut s: &str) -> &str {
-    loop {
-        let Some(last) = s.chars().last() else {
-            break;
-        };
+    while let Some(last) = s.chars().last() {
         let should_strip = match last {
             '。' | '，' | '；' | '：' | '！' | '？' | '、' | '》' | '」' | '』' | '】' | '）'
             | ',' | ';' | '.' | '!' | '?' | '>' | '"' | '\'' => true,

@@ -493,7 +493,7 @@ mod tests {
         let _ = fs::write(base.join(".hidden_dir/secret.txt"), "ignored");
 
         let cancel = AtomicBool::new(false);
-        let idx = build_full_index(&[base.clone()], &[], 1_000, &cancel);
+        let idx = build_full_index(std::slice::from_ref(&base), &[], 1_000, &cancel);
 
         let q_ok = link_start_core::FileQuery::parse("f jihua", false).unwrap();
         let res_ok = idx.search_files(&q_ok, 10);

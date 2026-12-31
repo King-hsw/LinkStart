@@ -22,6 +22,7 @@ tracing = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 png = { workspace = true }
+# 与 gpui 0.3 使用的 windows 0.62 对齐，避免版本分裂；用于 COM 接口（IShellLinkW / IPersistFile / IImageList）。
 windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -29,6 +30,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# 与 global-hotkey 0.8 使用的 windows-sys 0.59 对齐，避免版本分裂；用于轻量 Win32 C API 调用。
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

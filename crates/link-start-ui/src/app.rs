@@ -713,6 +713,7 @@ impl LauncherView {
     /// 窗口级鼠标移动跟踪（不受输入框 30px 区域裁剪，Windows 借助 GPUI 鼠标捕获持续跟随光标）：
     /// - 输入为空：任意方向位移 >= 4px 即可拖动窗口；
     /// - 输入非空：水平位移优先让位给文本拖选，仅明显纵向拖拽才转为拖动窗口。
+    ///
     /// 返回 `true` 表示当前处于窗口拖动中，调用方应拦截事件避免输入框同时产生文本选区。
     pub(crate) fn on_window_mouse_move(
         &mut self,
@@ -2137,11 +2138,9 @@ impl LauncherView {
         }
 
         // Cmd/Ctrl + Shift + C：复制当前选中项的完整本地路径或值
-        if (cmd || ctrl) && shift && key.eq_ignore_ascii_case("c") {
-            if self.copy_selected_path(cx) {
-                cx.stop_propagation();
-                return;
-            }
+        if (cmd || ctrl) && shift && key.eq_ignore_ascii_case("c") && self.copy_selected_path(cx) {
+            cx.stop_propagation();
+            return;
         }
 
         // Cmd/Ctrl + Enter：执行副动作（在文件管理器定位 / 复制链接等）
@@ -3191,9 +3190,9 @@ impl Render for LauncherView {
             ViewMode::RecordingHotkey { .. } => "按下组合键保存 · Esc 取消",
             ViewMode::Settings(_) => {
                 if cfg!(target_os = "macos") {
-                    "⌘1-3 切换分组 · ⌘, 或 Esc 返回"
+                    "⌘1-4 切换分组 · ⌘, 或 Esc 返回"
                 } else {
-                    "Ctrl+1-3 切换分组 · Ctrl+, 或 Esc 返回"
+                    "Ctrl+1-4 切换分组 · Ctrl+, 或 Esc 返回"
                 }
             }
             ViewMode::Search => {

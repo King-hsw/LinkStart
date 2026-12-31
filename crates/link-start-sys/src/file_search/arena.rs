@@ -529,7 +529,7 @@ impl CompactFileIndex {
                     }
 
                     if local.len() > limit * 2 {
-                        local.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                        local.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
                         local.truncate(limit);
                     }
                     local
@@ -612,7 +612,7 @@ impl CompactFileIndex {
         }
 
         // 最近修改的文件优先扫描，大幅提升日常代码与文档搜索体感
-        hits.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        hits.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         hits.truncate(max_candidates);
 
         hits.into_iter()
@@ -755,9 +755,7 @@ impl CompactFileIndex {
             let full_lower = self.reconstruct_path_string(id).to_lowercase();
             let full_bytes = full_lower.as_bytes();
             for pf in &compiled.path_finders {
-                if pf.find(full_bytes).is_none() {
-                    return None;
-                }
+                pf.find(full_bytes)?;
             }
             for excl in &compiled.exclude_finders {
                 if excl.find(full_bytes).is_some() {
@@ -902,13 +900,9 @@ impl CompactFileIndex {
         let pinyin_arena_len = read_u32_le(&bytes, &mut cursor)? as usize;
 
         let expected_total = SNAPSHOT_HEADER_BYTES
-            .checked_add(nodes_len.checked_mul(FILE_NODE_DISK_BYTES).unwrap_or(usize::MAX))
+            .checked_add(nodes_len.saturating_mul(FILE_NODE_DISK_BYTES))
             .and_then(|v| {
-                v.checked_add(
-                    pinyin_entries_len
-                        .checked_mul(PINYIN_ENTRY_DISK_BYTES)
-                        .unwrap_or(usize::MAX),
-                )
+                v.checked_add(pinyin_entries_len.saturating_mul(PINYIN_ENTRY_DISK_BYTES))
             })
             .and_then(|v| v.checked_add(name_arena_len))
             .and_then(|v| v.checked_add(lower_arena_len))

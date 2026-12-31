@@ -38,7 +38,7 @@ pub enum FileSearchEvent {
 
 enum IndexControl {
     Rebuild,
-    Reload(AppConfig),
+    Reload(Box<AppConfig>),
     Shutdown,
 }
 
@@ -163,7 +163,7 @@ impl FileSearchService {
         if let Ok(mut guard) = self.runtime_cfg.write() {
             *guard = config.file_search.clone();
         }
-        let _ = self.index_tx.send(IndexControl::Reload(config.clone()));
+        let _ = self.index_tx.send(IndexControl::Reload(Box::new(config.clone())));
     }
 
     fn cancel_active_query(&self) {
@@ -320,6 +320,7 @@ fn run_index_manager(
                 start_pipeline(&config, false, &mut watcher_stop, &mut build_cancel);
             }
             IndexControl::Reload(new_cfg) => {
+                let new_cfg = *new_cfg;
                 let prev_roots = indexer::resolve_roots(&config);
                 let next_roots = indexer::resolve_roots(&new_cfg);
                 let needs_restart = config.file_search.enabled != new_cfg.file_search.enabled
