@@ -117,6 +117,9 @@ pub struct AppConfig {
     /// 是否启用后台剪贴板历史记录
     #[serde(default = "default_true")]
     pub clipboard_history_enabled: bool,
+    /// 登录系统后自动启动并常驻后台（以 `--background` 静默启动，仅通过全局快捷键呼出）
+    #[serde(default)]
+    pub launch_at_login: bool,
     /// 剪贴板历史最大保留条数
     #[serde(default = "default_max_clipboard_entries")]
     pub max_clipboard_entries: usize,
@@ -179,6 +182,7 @@ impl Default for AppConfig {
             theme: ThemePreference::System,
             max_results: default_max_results(),
             clipboard_history_enabled: default_true(),
+            launch_at_login: false,
             max_clipboard_entries: default_max_clipboard_entries(),
             search_templates: Vec::new(),
             custom_commands: Vec::new(),

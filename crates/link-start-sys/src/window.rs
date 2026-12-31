@@ -55,3 +55,37 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::TopAnchoredWindow;
+
+/// Windows 原生窗口显隐：常驻后台时把窗口真正隐藏（不再占用任务栏），
+/// 而不是仅最小化留下一个任务栏按钮；重新呼出时以不抢激活的方式先显示再激活。
+#[cfg(target_os = "windows")]
+mod win32_visibility {
+    use core::ffi::c_void;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_HIDE, SW_SHOWNA, ShowWindow, IsWindowVisible,
+    };
+
+    /// 隐藏窗口（`SW_HIDE`）：窗口从任务栏与 Alt+Tab 消失，消息循环与后台服务继续运行。
+    pub fn hide_window(hwnd: isize) {
+        unsafe {
+            ShowWindow(hwnd as *mut c_void, SW_HIDE);
+        }
+    }
+
+    /// 显示窗口但不改变前台激活状态（`SW_SHOWNA`），随后由 GPUI `activate_window` 置顶抢焦点。
+    pub fn show_window_no_activate(hwnd: isize) {
+        unsafe {
+            ShowWindow(hwnd as *mut c_void, SW_SHOWNA);
+        }
+    }
+
+    /// 查询窗口当前是否处于可见（非原生隐藏）状态。
+    pub fn is_window_visible(hwnd: isize) -> bool {
+        unsafe { IsWindowVisible(hwnd as *mut c_void) != 0 }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win32_visibility::{
+    hide_window, is_window_visible, show_window_no_activate,
+};

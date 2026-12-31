@@ -25,7 +25,7 @@ use link_start_sys::{
     AppConfig, AppLauncher, AppScanner, Clipboard, ClipboardWatcher, FileIndexStatus,
     FileSearchEvent, FileSearchService, HotkeyManager, Storage, ThemePreference, discover_plugins,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -348,6 +348,7 @@ impl LauncherView {
         cx: &mut Context<Self>,
         hotkey_manager: Option<HotkeyManager>,
         hotkey_warning: Option<String>,
+        start_in_background: bool,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let input_state = cx.new(|cx| {
@@ -382,7 +383,9 @@ impl LauncherView {
 
         // 从 Dock / 任务栏直接重新激活窗口时同步可见状态（绝不在失焦时自动隐藏，避免 Windows 启动抖动）
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            // Windows 上 SW_HIDE 后 GPUI 仍可能补发一次 active=true 的激活回调，
+            // 必须结合原生可见性判断，避免把已隐藏窗口的 is_hidden 误清为 false 导致热键二次失效。
+            if window.is_window_active() && Self::native_window_visible(window) {
                 this.is_hidden = false;
                 cx.notify();
             }
@@ -522,7 +525,7 @@ impl LauncherView {
             is_scanning: true,
             is_file_searching: false,
             last_file_search_ms: None,
-            is_hidden: false,
+            is_hidden: start_in_background,
             view_mode: ViewMode::Search,
             confirm_reset_config: false,
             clipboard_watcher_started: false,
@@ -566,6 +569,32 @@ impl LauncherView {
                 TopAnchoredWindow::from_ns_view(appkit.ns_view.as_ptr())
             },
             _ => None,
+        }
+    }
+
+    /// 提取 Windows 顶层窗口 HWND，用于后台常驻时原生隐藏/恢复窗口。
+    #[cfg(target_os = "windows")]
+    fn current_hwnd(window: &Window) -> Option<isize> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    /// 窗口当前是否在系统层面真实可见（Windows 以 `IsWindowVisible` 为准；其他平台沿用 GPUI 状态）。
+    fn native_window_visible(window: &Window) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            match Self::current_hwnd(window) {
+                Some(hwnd) => link_start_sys::is_window_visible(hwnd),
+                None => true,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = window;
+            true
         }
     }
 
@@ -838,7 +867,10 @@ impl LauncherView {
 
         #[cfg(target_os = "macos")]
         let should_show = self.is_hidden || !window.is_window_active();
-        #[cfg(not(target_os = "macos"))]
+        // Windows 以原生可见性为准：隐藏态无论 is_hidden 是否被激活回调污染，都应以当前真实显隐取反。
+        #[cfg(target_os = "windows")]
+        let should_show = !Self::native_window_visible(window);
+        #[cfg(target_os = "linux")]
         let should_show = self.is_hidden;
 
         if should_show {
@@ -850,6 +882,11 @@ impl LauncherView {
             self.sync_window_height(true, window, cx);
             // macOS 上 cx.hide() 隐藏了整个 NSApplication，必须先调用 cx.activate(true)
             // 把应用拉回前台，再通过 window.activate_window() 置顶并聚焦窗口。
+            // Windows 上常驻后台时窗口被原生 SW_HIDE 隐藏，需先 SW_SHOWNA 重新显示再激活。
+            #[cfg(target_os = "windows")]
+            if let Some(hwnd) = Self::current_hwnd(window) {
+                link_start_sys::show_window_no_activate(hwnd);
+            }
             cx.activate(true);
             window.activate_window();
             cx.notify();
@@ -901,12 +938,21 @@ impl LauncherView {
 
         // macOS 上仅调用 cx.hide()（NSApplication::hide）即可隐藏并归还焦点给前一个应用，
         // 若再调用 window.minimize_window() 会把窗口最小化进 Dock，导致热键无法正常唤起；
-        // Windows 上 cx.hide() 是空实现，需调用 window.minimize_window() 真正隐藏。
+        // Windows 上最小化会残留任务栏按钮，改为原生 SW_HIDE 彻底隐藏为后台常驻进程；
+        // Linux 上 cx.hide() 无实际隐藏效果，保留最小化兜底。
         #[cfg(target_os = "macos")]
         {
             cx.hide();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        match Self::current_hwnd(window) {
+            Some(hwnd) => link_start_sys::hide_window(hwnd),
+            None => {
+                cx.hide();
+                window.minimize_window();
+            }
+        }
+        #[cfg(target_os = "linux")]
         {
             cx.hide();
             window.minimize_window();

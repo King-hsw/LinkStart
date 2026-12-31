@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod clipboard;
 pub mod file_search;
 pub mod hotkey;
@@ -19,3 +20,5 @@ pub use storage::{
 };
 #[cfg(target_os = "macos")]
 pub use window::TopAnchoredWindow;
+#[cfg(target_os = "windows")]
+pub use window::{hide_window, is_window_visible, show_window_no_activate};

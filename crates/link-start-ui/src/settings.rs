@@ -105,6 +105,27 @@ impl LauncherView {
         self.save_config_with_toast(msg, cx);
     }
 
+    /// 切换开机自启动：同步写入/移除系统自启动项，成功后再持久化配置。
+    fn toggle_launch_at_login(&mut self, cx: &mut Context<Self>) {
+        let target = !self.config.launch_at_login;
+        match link_start_sys::autostart::set_enabled(target) {
+            Ok(()) => {
+                self.config.launch_at_login = target;
+                let msg = if target {
+                    "已开启开机自启动：登录系统后将静默常驻后台，可用全局快捷键随时呼出"
+                } else {
+                    "已关闭开机自启动"
+                };
+                self.save_config_with_toast(msg, cx);
+            }
+            Err(err) => {
+                tracing::error!("设置开机自启动失败: {err:#}");
+                self.set_toast(format!("设置开机自启动失败: {err}"), cx);
+                cx.notify();
+            }
+        }
+    }
+
     fn set_max_clipboard_entries(&mut self, max: usize, cx: &mut Context<Self>) {
         self.config.max_clipboard_entries = max;
         if let Ok(mut guard) = self.clipboard_history.write() {
@@ -311,6 +332,9 @@ impl LauncherView {
 
         self.confirm_reset_config = false;
         self.config = AppConfig::default();
+        if let Err(err) = link_start_sys::autostart::set_enabled(false) {
+            tracing::warn!("恢复默认设置时移除开机自启动项失败: {err:#}");
+        }
         self.apply_current_theme(window, cx);
         if let Some(ref mut hm) = self.hotkey_manager {
             let _ = hm.set_hotkey(link_start_sys::HotkeyManager::default_hotkey());
@@ -588,6 +612,20 @@ impl LauncherView {
                                     this.reset_hotkey_to_default(window, cx);
                                 })),
                             ),
+                    ))
+                    .child(Self::row_divider(palette))
+                    .child(Self::setting_row(
+                        "开机自启动",
+                        "登录系统后静默启动并常驻后台（不弹出窗口、不占任务栏），随时用全局快捷键呼出",
+                        palette,
+                        Self::toggle_switch(
+                            "toggle-launch-at-login",
+                            self.config.launch_at_login,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_launch_at_login(cx);
+                            }),
+                        ),
                     ))
                     .child(Self::row_divider(palette))
                     .child(Self::setting_row(

@@ -1,3 +1,6 @@
+// Windows 发布构建切到 GUI 子系统，避免开机自启动 / 后台常驻时弹出控制台黑框。
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod settings;
 
@@ -39,6 +42,12 @@ fn initial_launcher_bounds(initial_height: f32, cx: &App) -> WindowBounds {
 }
 
 fn main() {
+    // `--background`（开机自启动注册时写入）：静默拉起并常驻后台，不主动弹出/抢占焦点，
+    // 仅注册全局快捷键与后台服务，等待用户按快捷键呼出。
+    let start_in_background = std::env::args()
+        .skip(1)
+        .any(|arg| arg == link_start_sys::autostart::BACKGROUND_ARG);
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -53,6 +62,13 @@ fn main() {
                     st.load_config()
                 })
                 .unwrap_or_default();
+
+            // 已开启开机自启动时校正注册项为当前可执行文件（应用被移动/升级后自动修复路径）
+            if config.launch_at_login {
+                if let Err(err) = link_start_sys::autostart::enable() {
+                    tracing::warn!("同步开机自启动项失败: {err:#}");
+                }
+            }
 
             // 在创建窗口前先同步一次主题，避免首帧闪烁
             match config.theme {
@@ -100,20 +116,24 @@ fn main() {
             let window_options = WindowOptions {
                 window_bounds: Some(initial_launcher_bounds(initial_height, cx)),
                 titlebar: None,
-                focus: true,
-                show: true,
+                focus: !start_in_background,
+                show: !start_in_background,
                 is_movable: true,
                 is_resizable: false,
                 window_background,
                 ..Default::default()
             };
 
-            let open_task = gpui_kit::open_window(window_options, cx, |window, cx| {
+            let open_task = gpui_kit::open_window(window_options, cx, move |window, cx| {
                 // Windows 上 cx.activate() 是空实现，用窗口级 activate_window 抢前台焦点，
                 // 否则失焦自动隐藏逻辑会立刻把刚启动的窗口最小化。
-                window.activate_window();
-                let view =
-                    cx.new(|cx| LauncherView::new(window, cx, hotkey_manager, hotkey_warning));
+                // 后台启动时不激活窗口，避免登录时抢焦点。
+                if !start_in_background {
+                    window.activate_window();
+                }
+                let view = cx.new(|cx| {
+                    LauncherView::new(window, cx, hotkey_manager, hotkey_warning, start_in_background)
+                });
 
                 // 通过 GPUI 异步执行器零轮询监听全局快捷键事件
                 if let Some(rx) = hotkey_rx {
@@ -137,6 +157,8 @@ fn main() {
             });
 
             open_task.detach_and_log_err(cx);
-            cx.activate(true);
+            if !start_in_background {
+                cx.activate(true);
+            }
         });
 }
