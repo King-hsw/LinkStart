@@ -154,6 +154,11 @@ fn main() {
             };
 
             let open_task = gpui_kit::open_window(window_options, cx, move |window, cx| {
+                // Windows 上必须在首次激活显示前就清除 WS_EX_APPWINDOW / 设置 WS_EX_TOOLWINDOW
+                // 并关闭系统圆角与投影，避免首次启动瞬间出现或残留任务栏按钮。
+                #[cfg(target_os = "windows")]
+                LauncherView::tune_windows_window(window);
+
                 // Windows 上 cx.activate() 是空实现，用窗口级 activate_window 抢前台焦点，
                 // 否则失焦自动隐藏逻辑会立刻把刚启动的窗口最小化。
                 // 后台启动时不激活窗口，避免登录时抢焦点。
