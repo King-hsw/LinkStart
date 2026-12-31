@@ -5,10 +5,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, ObjectFit, Render, RetainAllImageCache, Rgba, ScrollStrategy,
-    SharedString, SpringConfig, SpringState, Subscription, UniformListScrollHandle, Window,
-    WindowAppearance, WindowControlArea, div, ease_out_quint, img, pulsating_between, px, rgba,
-    transparent_black, uniform_list,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
+    Point, Render, RetainAllImageCache, Rgba, ScrollStrategy, SharedString, SpringConfig,
+    SpringState, Subscription, UniformListScrollHandle, Window, WindowAppearance, WindowControlArea,
+    div, ease_out_quint, img, pulsating_between, px, rgba, transparent_black, uniform_list,
 };
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::size;
@@ -229,9 +229,10 @@ pub(crate) fn resolve_theme_mode(pref: ThemePreference, appearance: WindowAppear
 
 fn apply_theme_mode(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     Theme::change(mode, Some(window), cx);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        // 清除 gpui-component Root 默认绘制的不透明底色，让 macOS 原生毛玻璃模糊层透出来
+        // 清除 gpui-component Root 默认绘制的不透明底色：macOS 让原生毛玻璃层透出来，
+        // Windows 让窗口四角保持透明，只显示应用自绘的 12px 圆角卡片（否则四角露出白底）。
         Theme::global_mut(cx).tokens.background = transparent_black().into();
     }
 }
@@ -341,6 +342,12 @@ pub struct LauncherView {
     window_height_target: f32,
     window_height_last_step: Option<Instant>,
     window_height_animating: bool,
+    /// 输入框内按下左键的起点（逻辑像素）：位移超过阈值才转为拖动窗口，
+    /// 保证单击定位光标、拖选文本与拖动窗口可以共存。
+    input_drag_origin: Option<Point<Pixels>>,
+    /// Windows 上输入框拖动窗口的手动跟随状态（GPUI 未实现 `start_window_move`）。
+    #[cfg(target_os = "windows")]
+    input_window_drag: Option<link_start_sys::WindowDrag>,
     #[cfg(target_os = "macos")]
     top_anchored_window: Option<TopAnchoredWindow>,
     icon_cache: Entity<RetainAllImageCache>,
@@ -595,6 +602,9 @@ impl LauncherView {
             window_height_target: initial_height,
             window_height_last_step: None,
             window_height_animating: false,
+            input_drag_origin: None,
+            #[cfg(target_os = "windows")]
+            input_window_drag: None,
             #[cfg(target_os = "macos")]
             top_anchored_window,
             icon_cache: RetainAllImageCache::new(cx),
@@ -639,6 +649,60 @@ impl LauncherView {
         match handle.as_raw() {
             RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
             _ => None,
+        }
+    }
+
+    /// 在输入框区域按下左键时记录起点；真正的点击 / 文本选择仍由输入框正常处理。
+    pub(crate) fn on_input_mouse_down(&mut self, position: Point<Pixels>, window: &Window) {
+        self.input_drag_origin = Some(position);
+        #[cfg(target_os = "windows")]
+        {
+            // 按下时就记录起点光标与窗口位置，越过拖动阈值后窗口与光标位移严格对齐、无滞后。
+            self.input_window_drag =
+                Self::current_hwnd(window).and_then(link_start_sys::begin_window_drag);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = window;
+        }
+    }
+
+    /// 输入框内按住左键移动：位移超过 4px 后转为拖动窗口，未超过则保持原有点击/选择行为。
+    pub(crate) fn on_input_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.reset_input_drag();
+            return;
+        }
+        if let Some(origin) = self.input_drag_origin {
+            let delta = event.position - origin;
+            if delta.x.as_f32().abs() < 4.0 && delta.y.as_f32().abs() < 4.0 {
+                return;
+            }
+            // 越过阈值：结束“待点击”状态，转为拖动窗口（点击定位光标与文本选择仍保持正常）。
+            self.input_drag_origin = None;
+            #[cfg(not(target_os = "windows"))]
+            {
+                _window.start_window_move();
+                return;
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(drag) = self.input_window_drag.as_ref() {
+            drag.move_to_cursor();
+        }
+    }
+
+    /// 结束输入框拖动状态（松开左键或离开输入框时调用）。
+    pub(crate) fn reset_input_drag(&mut self) {
+        self.input_drag_origin = None;
+        #[cfg(target_os = "windows")]
+        {
+            self.input_window_drag = None;
         }
     }
 
@@ -2936,6 +3000,18 @@ impl Render for LauncherView {
                         .flex_1()
                         .min_w_0()
                         .text_base()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, _| {
+                                this.on_input_mouse_down(event.position, window);
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                            this.on_input_mouse_move(event, window, cx);
+                        }))
+                        .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| {
+                            this.reset_input_drag();
+                        }))
                         .child(Input::new(&self.input_state).appearance(false)),
                 )
                 // 非空时显示一键清空按钮（点击即收回紧凑搜索栏）

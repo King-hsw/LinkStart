@@ -22,5 +22,6 @@ pub use storage::{
 pub use window::TopAnchoredWindow;
 #[cfg(target_os = "windows")]
 pub use window::{
-    hide_window, is_window_visible, show_window_no_activate, tune_launcher_window,
+    WindowDrag, begin_window_drag, hide_window, is_window_visible, show_window_no_activate,
+    tune_launcher_window,
 };

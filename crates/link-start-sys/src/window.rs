@@ -117,3 +117,72 @@ mod win32_visibility {
 pub use win32_visibility::{
     hide_window, is_window_visible, show_window_no_activate, tune_launcher_window,
 };
+
+/// 交互区域（如输入框）的自定义窗口拖动：GPUI 在 Windows 上没有实现
+/// `Window::start_window_move`，而 `window_control_area(Drag)` 会把整块区域变成
+/// `HTCAPTION` 导致输入框无法点击，因此改为按住移动超过阈值后由应用手动跟随光标移动窗口。
+#[cfg(target_os = "windows")]
+mod win32_drag {
+    use core::ffi::c_void;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    /// 一次进行中的窗口拖动会话：记录起始光标与窗口位置，鼠标移动时按位移更新窗口坐标。
+    pub struct WindowDrag {
+        hwnd: isize,
+        start_cursor: (i32, i32),
+        start_origin: (i32, i32),
+    }
+
+    /// 以当前光标位置为起点开始拖动窗口；获取光标或窗口位置失败时返回 `None`。
+    pub fn begin_window_drag(hwnd: isize) -> Option<WindowDrag> {
+        let mut cursor = POINT { x: 0, y: 0 };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            if GetCursorPos(&mut cursor) == 0 {
+                return None;
+            }
+            if GetWindowRect(hwnd as *mut c_void, &mut rect) == 0 {
+                return None;
+            }
+        }
+        Some(WindowDrag {
+            hwnd,
+            start_cursor: (cursor.x, cursor.y),
+            start_origin: (rect.left, rect.top),
+        })
+    }
+
+    impl WindowDrag {
+        /// 把窗口移动到与当前光标位移一致的位置（不改变大小、层级与焦点）。
+        pub fn move_to_cursor(&self) {
+            let mut cursor = POINT { x: 0, y: 0 };
+            unsafe {
+                if GetCursorPos(&mut cursor) == 0 {
+                    return;
+                }
+                let dx = cursor.x - self.start_cursor.0;
+                let dy = cursor.y - self.start_cursor.1;
+                let _ = SetWindowPos(
+                    self.hwnd as *mut c_void,
+                    core::ptr::null_mut(),
+                    self.start_origin.0 + dx,
+                    self.start_origin.1 + dy,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win32_drag::{WindowDrag, begin_window_drag};
