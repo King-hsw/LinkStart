@@ -1,15 +1,21 @@
 use crate::app::{
-    LauncherView, SettingsTab, UiPalette, ViewMode, format_compact_count, resolve_theme_mode,
+    LauncherView, SEARCH_BAR_HEIGHT, SettingsTab, UiPalette, ViewMode, format_compact_count,
+    resolve_theme_mode,
 };
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Focusable, FontWeight, PathPromptOptions, SharedString, Window, div, px,
+    Animation, AnimationExt, AnyElement, Context, Focusable, FontWeight, MouseButton,
+    PathPromptOptions, SharedString, SpringAnimation, SpringConfig, Window, WindowControlArea, div,
+    ease_out_quint, px, rgba,
 };
 use link_start_sys::{AppConfig, AppLauncher, Clipboard, FileIndexStatus, ThemePreference};
 use std::path::PathBuf;
+use std::time::Duration;
+
+const TOGGLE_SPRING: SpringConfig = SpringConfig::new(520.0, 34.0, 1.0);
 
 impl LauncherView {
     pub(crate) fn open_settings(
@@ -23,7 +29,7 @@ impl LauncherView {
         }
         self.view_mode = ViewMode::Settings(tab);
         self.confirm_reset_config = false;
-        self.status_toast = None;
+        self.clear_toast();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -36,6 +42,9 @@ impl LauncherView {
     }
 
     pub(crate) fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.view_mode == ViewMode::Settings(tab) {
+            return;
+        }
         self.view_mode = ViewMode::Settings(tab);
         self.confirm_reset_config = false;
         cx.notify();
@@ -44,10 +53,11 @@ impl LauncherView {
     fn save_config_with_toast(&mut self, ok_msg: impl Into<String>, cx: &mut Context<Self>) {
         let msg = ok_msg.into();
         self.confirm_reset_config = false;
-        self.status_toast = Some(match self.persist_config() {
-            Ok(()) => msg.into(),
-            Err(err) => format!("{msg}，但写入配置失败: {err}").into(),
-        });
+        let final_msg = match self.persist_config() {
+            Ok(()) => msg,
+            Err(err) => format!("{msg}，但写入配置失败: {err}"),
+        };
+        self.set_toast(final_msg, cx);
         cx.notify();
     }
 
@@ -76,7 +86,9 @@ impl LauncherView {
     fn set_max_results(&mut self, max: usize, cx: &mut Context<Self>) {
         self.config.max_results = max;
         let query = self.input_state.read(cx).value().to_string();
-        self.refresh_results(&query);
+        if !query.trim().is_empty() {
+            self.refresh_results(&query);
+        }
         self.save_config_with_toast(format!("最大展示条数已设为 {max}"), cx);
     }
 
@@ -108,7 +120,7 @@ impl LauncherView {
         }
         self.persist_clipboard_history();
         self.confirm_reset_config = false;
-        self.status_toast = Some("已清空全部剪贴板历史".into());
+        self.set_toast("已清空全部剪贴板历史", cx);
         cx.notify();
     }
 
@@ -189,7 +201,7 @@ impl LauncherView {
                         cx,
                     );
                 } else {
-                    view.status_toast = Some("所选目录已在索引列表中".into());
+                    view.set_toast("所选目录已在索引列表中", cx);
                     cx.notify();
                 }
             });
@@ -221,7 +233,7 @@ impl LauncherView {
             .update(cx, |state, cx| state.set_value("", window, cx));
 
         if self.config.file_search.exclude_dirs.iter().any(|d| d == &name) {
-            self.status_toast = Some(format!("排除目录 `{name}` 已存在").into());
+            self.set_toast(format!("排除目录 `{name}` 已存在"), cx);
             cx.notify();
             return;
         }
@@ -244,9 +256,9 @@ impl LauncherView {
         if self.config.file_search.enabled {
             self.file_index_status = FileIndexStatus::Indexing;
             self.file_search.rebuild_index();
-            self.status_toast = Some("正在后台重建本地文件索引…".into());
+            self.set_toast("正在后台重建本地文件索引…", cx);
         } else {
-            self.status_toast = Some("请先启用本地文件索引".into());
+            self.set_toast("请先启用本地文件索引", cx);
         }
         cx.notify();
     }
@@ -256,31 +268,31 @@ impl LauncherView {
             let _ = st.ensure_dirs();
             match AppLauncher::open_directory(st.data_dir()) {
                 Ok(()) => {
-                    self.status_toast = Some("已在系统文件管理器中打开数据目录".into());
+                    self.set_toast("已在系统文件管理器中打开数据目录", cx);
                 }
                 Err(err) => {
                     tracing::error!("打开配置目录失败: {err:#}");
-                    self.status_toast = Some("打开配置目录失败".into());
+                    self.set_toast("打开配置目录失败", cx);
                 }
             }
         } else {
-            self.status_toast = Some("无法定位配置目录".into());
+            self.set_toast("无法定位配置目录", cx);
         }
         cx.notify();
     }
 
     fn copy_config_path_from_settings(&mut self, cx: &mut Context<Self>) {
         let Some(ref st) = self.storage else {
-            self.status_toast = Some("无法定位配置文件路径".into());
+            self.set_toast("无法定位配置文件路径", cx);
             cx.notify();
             return;
         };
         let path_str = st.data_dir().join("config.json").to_string_lossy().into_owned();
         match Clipboard::copy_text(&path_str) {
-            Ok(()) => self.status_toast = Some(format!("已复制路径: {path_str}").into()),
+            Ok(()) => self.set_toast(format!("已复制路径: {path_str}"), cx),
             Err(err) => {
                 tracing::error!("复制配置路径失败: {err:#}");
-                self.status_toast = Some("复制路径失败".into());
+                self.set_toast("复制路径失败", cx);
             }
         }
         cx.notify();
@@ -289,7 +301,10 @@ impl LauncherView {
     fn reset_config_to_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.confirm_reset_config {
             self.confirm_reset_config = true;
-            self.status_toast = Some("再次点击「确认恢复默认」将重置全部配置（保留剪贴板与使用记录）".into());
+            self.set_toast(
+                "再次点击「确认恢复默认」将重置全部配置（保留剪贴板与使用记录）",
+                cx,
+            );
             cx.notify();
             return;
         }
@@ -307,7 +322,9 @@ impl LauncherView {
         self.re_register_all_providers();
         self.file_search.reload_config(&self.config);
         let query = self.input_state.read(cx).value().to_string();
-        self.refresh_results(&query);
+        if !query.trim().is_empty() {
+            self.refresh_results(&query);
+        }
         self.save_config_with_toast("已恢复全部默认设置并写入 config.json", cx);
     }
 
@@ -329,8 +346,8 @@ impl LauncherView {
             div()
                 .id(("settings-tab", idx))
                 .px_3()
-                .py(px(4.))
-                .rounded(px(6.))
+                .py(px(5.))
+                .rounded(px(7.))
                 .bg(if is_active {
                     palette.card_active_bg
                 } else {
@@ -355,6 +372,7 @@ impl LauncherView {
                 })
                 .cursor_pointer()
                 .hover(move |s| s.bg(palette.pill_hover_bg).text_color(palette.text_primary))
+                .active(move |s| s.bg(palette.pill_active_bg))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_settings_tab(tab, cx);
                 }))
@@ -363,8 +381,9 @@ impl LauncherView {
 
         div()
             .w_full()
+            .h(px(SEARCH_BAR_HEIGHT))
+            .flex_shrink_0()
             .px_4()
-            .py_3()
             .border_b_1()
             .border_color(palette.divider)
             .flex()
@@ -381,8 +400,19 @@ impl LauncherView {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move();
+                            })
                             .child(
                                 div()
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded(px(8.))
+                                    .bg(palette.accent_soft)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .text_color(palette.accent)
                                     .child(Icon::new(IconName::Settings)),
                             )
@@ -400,15 +430,20 @@ impl LauncherView {
                 div()
                     .id("settings-back-to-search")
                     .px_2()
-                    .py(px(4.))
-                    .rounded(px(6.))
+                    .py(px(5.))
+                    .rounded(px(7.))
                     .bg(palette.pill_bg)
                     .border_1()
                     .border_color(palette.pill_border)
                     .text_xs()
                     .text_color(palette.pill_text)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(palette.pill_hover_bg).text_color(palette.text_primary))
+                    .hover(move |s| {
+                        s.bg(palette.pill_hover_bg)
+                            .border_color(palette.accent)
+                            .text_color(palette.text_primary)
+                    })
+                    .active(move |s| s.bg(palette.pill_active_bg))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_settings(window, cx);
                     }))
@@ -417,7 +452,7 @@ impl LauncherView {
             .into_any_element()
     }
 
-    /// 设置主内容区（支持纵向滚动）。
+    /// 设置主内容区（支持纵向滚动，切换分组时附带丝滑淡入上浮过渡）。
     pub(crate) fn render_settings_body(
         &self,
         active_tab: SettingsTab,
@@ -444,7 +479,12 @@ impl LauncherView {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(content),
+                    .child(content)
+                    .with_animation(
+                        ("settings-tab-body", active_tab.index()),
+                        Animation::new(Duration::from_millis(165)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t).pt(px(12.0 + (1.0 - t) * 6.0)),
+                    ),
             )
             .into_any_element()
     }
@@ -527,16 +567,26 @@ impl LauncherView {
                                     .child(hotkey_label),
                             )
                             .child(
-                                Self::action_button("settings-edit-hotkey", "录制快捷键", true, palette)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_hotkey_recorder_from_settings(window, cx);
-                                    })),
+                                Self::action_button(
+                                    "settings-edit-hotkey",
+                                    "录制快捷键",
+                                    true,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_hotkey_recorder_from_settings(window, cx);
+                                })),
                             )
                             .child(
-                                Self::action_button("settings-reset-hotkey", "恢复默认", false, palette)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reset_hotkey_to_default(window, cx);
-                                    })),
+                                Self::action_button(
+                                    "settings-reset-hotkey",
+                                    "恢复默认",
+                                    false,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_hotkey_to_default(window, cx);
+                                })),
                             ),
                     ))
                     .child(Self::row_divider(palette))
@@ -558,10 +608,10 @@ impl LauncherView {
                             "toggle-clipboard",
                             self.config.clipboard_history_enabled,
                             palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_clipboard_history(cx);
-                        })),
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_clipboard_history(cx);
+                            }),
+                        ),
                     ))
                     .child(Self::row_divider(palette))
                     .child(Self::setting_row(
@@ -687,7 +737,12 @@ impl LauncherView {
             })
             .collect();
 
-        let max_entries_opts = [(100_000usize, "10万"), (300_000, "30万"), (500_000, "50万"), (1_000_000, "100万")];
+        let max_entries_opts = [
+            (100_000usize, "10万"),
+            (300_000, "30万"),
+            (500_000, "50万"),
+            (1_000_000, "100万"),
+        ];
         let max_entries_pills = max_entries_opts.into_iter().enumerate().map(|(i, (val, label))| {
             let active = self.config.file_search.max_indexed_entries == val;
             Self::pill_button(("set-max-idx", i), label, active, palette).on_click(cx.listener(
@@ -697,7 +752,12 @@ impl LauncherView {
             ))
         });
 
-        let content_mb_opts = [(1_024usize, "1 MB"), (2_048, "2 MB"), (5_120, "5 MB"), (10_240, "10 MB")];
+        let content_mb_opts = [
+            (1_024usize, "1 MB"),
+            (2_048, "2 MB"),
+            (5_120, "5 MB"),
+            (10_240, "10 MB"),
+        ];
         let content_mb_pills = content_mb_opts.into_iter().enumerate().map(|(i, (kb, label))| {
             let active = self.config.file_search.content_max_file_size_kb == kb;
             Self::pill_button(("set-l2-mb", i), label, active, palette).on_click(cx.listener(
@@ -732,10 +792,10 @@ impl LauncherView {
                             "toggle-fs-enabled",
                             self.config.file_search.enabled,
                             palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_file_search_enabled(cx);
-                        })),
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_file_search_enabled(cx);
+                            }),
+                        ),
                     ))
                     .child(Self::row_divider(palette))
                     .child(Self::setting_row(
@@ -746,10 +806,10 @@ impl LauncherView {
                             "toggle-fs-mix",
                             self.config.file_search.mix_without_prefix,
                             palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_mix_without_prefix(cx);
-                        })),
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_mix_without_prefix(cx);
+                            }),
+                        ),
                     ))
                     .child(Self::row_divider(palette))
                     .child(Self::setting_row(
@@ -760,10 +820,10 @@ impl LauncherView {
                             "toggle-fs-default-dirs",
                             self.config.file_search.include_default_dirs,
                             palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_include_default_dirs(cx);
-                        })),
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_include_default_dirs(cx);
+                            }),
+                        ),
                     )),
             )
             // 2. 自定义索引目录
@@ -837,13 +897,21 @@ impl LauncherView {
                                             .bg(palette.pill_bg)
                                             .border_1()
                                             .border_color(palette.pill_border)
-                                            .child(Input::new(&self.exclude_dir_input).appearance(false)),
+                                            .child(
+                                                Input::new(&self.exclude_dir_input)
+                                                    .appearance(false),
+                                            ),
                                     )
                                     .child(
-                                        Self::action_button("settings-add-exclude", "添加", false, palette)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.add_exclude_dir_from_input(window, cx);
-                                            })),
+                                        Self::action_button(
+                                            "settings-add-exclude",
+                                            "添加",
+                                            false,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_exclude_dir_from_input(window, cx);
+                                        })),
                                     ),
                             ),
                     )
@@ -927,16 +995,26 @@ impl LauncherView {
                             .items_center()
                             .gap_2()
                             .child(
-                                Self::action_button("settings-open-data-dir", "打开数据目录", true, palette)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_data_dir_from_settings(cx);
-                                    })),
+                                Self::action_button(
+                                    "settings-open-data-dir",
+                                    "打开数据目录",
+                                    true,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_data_dir_from_settings(cx);
+                                })),
                             )
                             .child(
-                                Self::action_button("settings-copy-cfg-path", "复制配置路径", false, palette)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_config_path_from_settings(cx);
-                                    })),
+                                Self::action_button(
+                                    "settings-copy-cfg-path",
+                                    "复制配置路径",
+                                    false,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_config_path_from_settings(cx);
+                                })),
                             ),
                     ),
             )
@@ -1088,6 +1166,7 @@ impl LauncherView {
             })
             .cursor_pointer()
             .hover(move |s| s.bg(palette.pill_hover_bg).border_color(palette.accent))
+            .active(move |s| s.bg(palette.pill_active_bg))
             .child(label.into())
     }
 
@@ -1117,46 +1196,53 @@ impl LauncherView {
             .text_color(palette.text_primary)
             .cursor_pointer()
             .hover(move |s| s.bg(palette.pill_hover_bg).border_color(palette.accent))
+            .active(move |s| s.bg(palette.pill_active_bg))
             .child(label.into())
     }
 
+    /// 物理弹簧驱动的开关组件：滑块位置与轨道颜色均平滑过渡。
     fn toggle_switch(
         id: &'static str,
         enabled: bool,
         palette: UiPalette,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+    ) -> AnyElement {
+        let knob_off = palette.text_secondary;
+        let knob_on = rgba(0xffffffff);
+        let track_off = palette.pill_bg;
+        let track_on = palette.accent;
+        let border_off = palette.pill_border;
+        let border_on = palette.accent;
+
         div()
             .id(id)
             .w(px(38.))
             .h(px(22.))
             .px(px(2.))
             .rounded(px(11.))
-            .bg(if enabled {
-                palette.accent
-            } else {
-                palette.pill_bg
-            })
             .border_1()
-            .border_color(if enabled {
-                palette.accent
-            } else {
-                palette.pill_border
-            })
             .flex()
             .items_center()
-            .justify_end()
-            .when(!enabled, |el| el.justify_start())
             .cursor_pointer()
-            .child(
-                div()
-                    .w(px(16.))
-                    .h(px(16.))
-                    .rounded(px(8.))
-                    .bg(if enabled {
-                        gpui_kit::rgba(0xffffffff)
-                    } else {
-                        palette.text_secondary
-                    }),
+            .on_click(on_click)
+            .with_spring(
+                (id, 1usize),
+                SpringAnimation::new(TOGGLE_SPRING).to(enabled),
+                move |track, phase| {
+                    let track_bg = phase.interpolate_clamped(track_off, track_on);
+                    let border_col = phase.interpolate_clamped(border_off, border_on);
+                    let knob_col = phase.interpolate_clamped(knob_off, knob_on);
+                    let offset = phase.interpolate_clamped(px(0.), px(16.));
+                    track.bg(track_bg).border_color(border_col).child(
+                        div()
+                            .w(px(16.))
+                            .h(px(16.))
+                            .ml(offset)
+                            .rounded(px(8.))
+                            .bg(knob_col),
+                    )
+                },
             )
+            .into_any_element()
     }
 }

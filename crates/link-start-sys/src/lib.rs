@@ -6,6 +6,7 @@ pub mod platform;
 pub mod plugin_host;
 pub mod scanner;
 pub mod storage;
+pub mod window;
 
 pub use clipboard::{Clipboard, ClipboardWatcher};
 pub use file_search::{CompactFileIndex, FileIndexStatus, FileSearchEvent, FileSearchService};
@@ -16,3 +17,5 @@ pub use scanner::{AppScanner, InstalledAppsProvider};
 pub use storage::{
     AppConfig, FileSearchBackendMode, FileSearchConfig, Storage, ThemePreference,
 };
+#[cfg(target_os = "macos")]
+pub use window::TopAnchoredWindow;

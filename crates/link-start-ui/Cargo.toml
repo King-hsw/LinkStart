@@ -13,4 +13,5 @@ anyhow = { workspace = true }
 gpui-kit = { workspace = true }
 link-start-core = { workspace = true }
 link-start-sys = { workspace = true }
+raw-window-handle = { workspace = true }
 tracing = { workspace = true }

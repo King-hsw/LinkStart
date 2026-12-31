@@ -1,11 +1,42 @@
 mod app;
 mod settings;
 
-use app::LauncherView;
+use app::{
+    COMPACT_HEIGHT, COMPACT_TOAST_HEIGHT, LAUNCHER_WIDTH, LauncherView, MAX_DROPDOWN_WINDOW_HEIGHT,
+};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
-use gpui_kit::{WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    App, Bounds, WindowBackgroundAppearance, WindowBounds, WindowOptions, point, px, size,
+};
 use link_start_sys::{HotkeyManager, Storage, SystemEvent, ThemePreference};
+
+/// 将启动器定位在主屏幕水平居中、垂直偏上的黄金视觉区（类似 Spotlight / Raycast），
+/// 这样展开下拉结果时窗口恰好落在视觉中心，顶部搜索栏始终锚定不跳动。
+fn initial_launcher_bounds(initial_height: f32, cx: &App) -> WindowBounds {
+    let target_size = size(px(LAUNCHER_WIDTH), px(initial_height));
+    let bounds = cx
+        .primary_display()
+        .map(|display| {
+            let visible = display.visible_bounds();
+            let clamped_width = target_size.width.min(visible.size.width);
+            let clamped_height = target_size.height.min(visible.size.height);
+            let origin_x = visible.origin.x + ((visible.size.width - clamped_width) * 0.5).max(px(0.));
+            let top_offset =
+                ((visible.size.height - px(MAX_DROPDOWN_WINDOW_HEIGHT)) * 0.34).max(px(72.));
+            let origin_y = (visible.origin.y + top_offset)
+                .min((visible.origin.y + visible.size.height - clamped_height).max(visible.origin.y));
+            Bounds {
+                origin: point(origin_x, origin_y),
+                size: size(clamped_width, clamped_height),
+            }
+        })
+        .unwrap_or_else(|| Bounds {
+            origin: point(px(300.), px(160.)),
+            size: target_size,
+        });
+    WindowBounds::Windowed(bounds)
+}
 
 fn main() {
     gpui_kit::application()
@@ -60,12 +91,19 @@ fn main() {
             #[cfg(not(target_os = "macos"))]
             let window_background = WindowBackgroundAppearance::Opaque;
 
+            let initial_height = if hotkey_warning.is_some() {
+                COMPACT_TOAST_HEIGHT
+            } else {
+                COMPACT_HEIGHT
+            };
+
             let window_options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(680.), px(440.)), cx)),
+                window_bounds: Some(initial_launcher_bounds(initial_height, cx)),
                 titlebar: None,
                 focus: true,
                 show: true,
                 is_movable: true,
+                is_resizable: false,
                 window_background,
                 ..Default::default()
             };

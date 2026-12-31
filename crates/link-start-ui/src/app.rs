@@ -4,26 +4,58 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, ObjectFit, Render, RetainAllImageCache, Rgba, ScrollStrategy, SharedString,
-    Subscription, UniformListScrollHandle, Window, WindowAppearance, div, img, px, rgba,
+    Animation, AnimationExt, AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, MouseButton, ObjectFit, Render, RetainAllImageCache, Rgba, ScrollStrategy,
+    SharedString, SpringConfig, SpringState, Subscription, UniformListScrollHandle, Window,
+    WindowAppearance, WindowControlArea, div, ease_out_quint, img, pulsating_between, px, rgba,
     transparent_black, uniform_list,
 };
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::size;
 use link_start_core::{
     Action, BuiltinCommandsProvider, CalculatorProvider, ClipboardHistory,
-    ClipboardHistoryProvider, CustomCommandsProvider, DevToolsProvider, FileQuery, IconSource,
-    InternalAction, SearchEngine, SearchItem, WebSearchProvider, sanitize_url_for_open,
+    ClipboardHistoryProvider, CustomCommandsProvider, DevToolsProvider, FileQuery, FileQueryMode,
+    IconSource, InternalAction, SearchEngine, SearchItem, WebSearchProvider, detect_url,
+    sanitize_url_for_open,
 };
 use link_start_sys::scanner::APPS_PROVIDER_ID;
+#[cfg(target_os = "macos")]
+use link_start_sys::TopAnchoredWindow;
 use link_start_sys::{
     AppConfig, AppLauncher, AppScanner, Clipboard, ClipboardWatcher, FileIndexStatus,
     FileSearchEvent, FileSearchService, HotkeyManager, Storage, ThemePreference, discover_plugins,
 };
+#[cfg(target_os = "macos")]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub(crate) const LAUNCHER_WIDTH: f32 = 680.0;
+pub(crate) const SEARCH_BAR_HEIGHT: f32 = 60.0;
+/// 仅包含搜索栏（含上下 1px 边框）的紧凑高度：打开程序时不展示下拉框。
+pub(crate) const COMPACT_HEIGHT: f32 = 62.0;
+/// 紧凑状态下存在瞬态提示条（Toast）时的高度，提示消失后自动平滑收回至 `COMPACT_HEIGHT`。
+pub(crate) const COMPACT_TOAST_HEIGHT: f32 = 94.0;
+const ROW_OUTER_HEIGHT: f32 = 52.0;
+const ROW_INNER_HEIGHT: f32 = 48.0;
+const LIST_VERTICAL_PADDING: f32 = 16.0;
+const MAX_VISIBLE_ROWS: usize = 7;
+const FOOTER_HEIGHT: f32 = 36.0;
+const EMPTY_BODY_HEIGHT: f32 = 128.0;
+pub(crate) const MAX_DROPDOWN_WINDOW_HEIGHT: f32 = SEARCH_BAR_HEIGHT
+    + 2.0
+    + 1.0
+    + (MAX_VISIBLE_ROWS as f32 * ROW_OUTER_HEIGHT + LIST_VERTICAL_PADDING)
+    + FOOTER_HEIGHT;
+pub(crate) const SETTINGS_WINDOW_HEIGHT: f32 = 508.0;
+pub(crate) const HOTKEY_WINDOW_HEIGHT: f32 = 428.0;
+
+/// 临界微欠阻尼物理弹簧（ζ ≈ 0.93，~190ms 收敛）：展开/收起利落顺滑，连续键入时保留动量无顿挫。
+const WINDOW_HEIGHT_SPRING: SpringConfig = SpringConfig::new(560.0, 44.0, 1.0);
+const TOAST_AUTO_DISMISS: Duration = Duration::from_millis(3200);
 
 /// 自适应浅色 / 深色毛玻璃配色板。
 /// macOS 上配合 `WindowBackgroundAppearance::Blurred` 使用半透明着色层，
@@ -33,18 +65,27 @@ pub(crate) struct UiPalette {
     pub(crate) surface: Rgba,
     pub(crate) footer_bg: Rgba,
     pub(crate) outer_border: Rgba,
+    pub(crate) outer_border_active: Rgba,
     pub(crate) divider: Rgba,
     pub(crate) row_selected_bg: Rgba,
     pub(crate) row_selected_border: Rgba,
+    pub(crate) row_hover_bg: Rgba,
+    pub(crate) row_active_bg: Rgba,
     pub(crate) text_primary: Rgba,
     pub(crate) text_secondary: Rgba,
     pub(crate) text_muted: Rgba,
     pub(crate) accent: Rgba,
+    pub(crate) accent_soft: Rgba,
     pub(crate) pill_bg: Rgba,
     pub(crate) pill_border: Rgba,
     pub(crate) pill_hover_bg: Rgba,
+    pub(crate) pill_active_bg: Rgba,
     pub(crate) pill_text: Rgba,
+    pub(crate) keycap_bg: Rgba,
+    pub(crate) keycap_border: Rgba,
+    pub(crate) keycap_text: Rgba,
     pub(crate) badge_bg: Rgba,
+    pub(crate) badge_selected_bg: Rgba,
     pub(crate) badge_icon: Rgba,
     pub(crate) card_bg: Rgba,
     pub(crate) card_active_bg: Rgba,
@@ -52,6 +93,16 @@ pub(crate) struct UiPalette {
     pub(crate) error_bg: Rgba,
     pub(crate) error_border: Rgba,
     pub(crate) error_text: Rgba,
+    pub(crate) mode_file_bg: Rgba,
+    pub(crate) mode_file_text: Rgba,
+    pub(crate) mode_content_bg: Rgba,
+    pub(crate) mode_content_text: Rgba,
+    pub(crate) mode_clip_bg: Rgba,
+    pub(crate) mode_clip_text: Rgba,
+    pub(crate) mode_url_bg: Rgba,
+    pub(crate) mode_url_text: Rgba,
+    pub(crate) mode_tool_bg: Rgba,
+    pub(crate) mode_tool_text: Rgba,
 }
 
 impl UiPalette {
@@ -60,68 +111,106 @@ impl UiPalette {
         if is_dark {
             Self {
                 surface: if translucent {
-                    rgba(0x161820c4)
+                    rgba(0x141720cc)
                 } else {
-                    rgba(0x181a20ff)
+                    rgba(0x171920ff)
                 },
                 footer_bg: if translucent {
-                    rgba(0x101218b0)
+                    rgba(0x0f1118bc)
                 } else {
-                    rgba(0x14161bff)
+                    rgba(0x12141bff)
                 },
-                outer_border: rgba(0xffffff22),
+                outer_border: rgba(0xffffff24),
+                outer_border_active: rgba(0x7aa2ff68),
                 divider: rgba(0xffffff16),
-                row_selected_bg: rgba(0x5c85ff2c),
-                row_selected_border: rgba(0x5c85ffaa),
-                text_primary: rgba(0xf3f5f9ff),
-                text_secondary: rgba(0x9aa3b8ff),
-                text_muted: rgba(0x7c8496ff),
+                row_selected_bg: rgba(0x5c85ff2e),
+                row_selected_border: rgba(0x7aa2ff8c),
+                row_hover_bg: rgba(0xffffff0c),
+                row_active_bg: rgba(0x5c85ff42),
+                text_primary: rgba(0xf4f6fbff),
+                text_secondary: rgba(0x9ea7bdff),
+                text_muted: rgba(0x788196ff),
                 accent: rgba(0x7aa2ffff),
+                accent_soft: rgba(0x7aa2ff28),
                 pill_bg: rgba(0xffffff10),
                 pill_border: rgba(0xffffff1c),
-                pill_hover_bg: rgba(0x5c85ff26),
-                pill_text: rgba(0xc8d1e6ff),
+                pill_hover_bg: rgba(0x5c85ff28),
+                pill_active_bg: rgba(0x5c85ff3d),
+                pill_text: rgba(0xcad3e8ff),
+                keycap_bg: rgba(0xffffff10),
+                keycap_border: rgba(0xffffff20),
+                keycap_text: rgba(0xb4bfd6ff),
                 badge_bg: rgba(0xffffff12),
-                badge_icon: rgba(0x9fb4ffff),
+                badge_selected_bg: rgba(0x7aa2ff2e),
+                badge_icon: rgba(0xa5b9ffff),
                 card_bg: rgba(0xffffff0a),
-                card_active_bg: rgba(0x5c85ff2a),
+                card_active_bg: rgba(0x5c85ff2c),
                 card_border: rgba(0xffffff18),
                 error_bg: rgba(0xd9534f2b),
                 error_border: rgba(0xd9534faa),
                 error_text: rgba(0xffb4b4ff),
+                mode_file_bg: rgba(0x4c82ff2e),
+                mode_file_text: rgba(0x99b9ffff),
+                mode_content_bg: rgba(0x9b6dff2e),
+                mode_content_text: rgba(0xc9b0ffff),
+                mode_clip_bg: rgba(0x28c7962b),
+                mode_clip_text: rgba(0x7ae8c4ff),
+                mode_url_bg: rgba(0x22b8e82b),
+                mode_url_text: rgba(0x80dfffff),
+                mode_tool_bg: rgba(0xf59e0b2b),
+                mode_tool_text: rgba(0xfcd37dff),
             }
         } else {
             Self {
                 surface: if translucent {
-                    rgba(0xf7f8fcd4)
+                    rgba(0xf8f9fdd9)
                 } else {
                     rgba(0xf7f8fcff)
                 },
                 footer_bg: if translucent {
-                    rgba(0xeceff7b8)
+                    rgba(0xebeff7c4)
                 } else {
-                    rgba(0xeeeff5ff)
+                    rgba(0xedeff6ff)
                 },
-                outer_border: rgba(0x0000001a),
+                outer_border: rgba(0x0000001c),
+                outer_border_active: rgba(0x2f68f666),
                 divider: rgba(0x00000014),
-                row_selected_bg: rgba(0x2f68f61e),
-                row_selected_border: rgba(0x2f68f680),
+                row_selected_bg: rgba(0x2f68f61f),
+                row_selected_border: rgba(0x2f68f678),
+                row_hover_bg: rgba(0x00000008),
+                row_active_bg: rgba(0x2f68f630),
                 text_primary: rgba(0x16181fff),
                 text_secondary: rgba(0x525a6bff),
                 text_muted: rgba(0x747d8fff),
                 accent: rgba(0x2f68f6ff),
-                pill_bg: rgba(0x0000000c),
-                pill_border: rgba(0x00000018),
-                pill_hover_bg: rgba(0x2f68f618),
+                accent_soft: rgba(0x2f68f61a),
+                pill_bg: rgba(0x0000000b),
+                pill_border: rgba(0x00000017),
+                pill_hover_bg: rgba(0x2f68f61a),
+                pill_active_bg: rgba(0x2f68f62c),
                 pill_text: rgba(0x3a4252ff),
-                badge_bg: rgba(0x2f68f614),
+                keycap_bg: rgba(0xffffffb8),
+                keycap_border: rgba(0x0000001a),
+                keycap_text: rgba(0x475063ff),
+                badge_bg: rgba(0x2f68f612),
+                badge_selected_bg: rgba(0x2f68f626),
                 badge_icon: rgba(0x2f68f6ff),
-                card_bg: rgba(0xffffff99),
-                card_active_bg: rgba(0x2f68f61c),
+                card_bg: rgba(0xffffffa0),
+                card_active_bg: rgba(0x2f68f61e),
                 card_border: rgba(0x00000016),
                 error_bg: rgba(0xd9383a18),
                 error_border: rgba(0xd9383a80),
                 error_text: rgba(0xb42318ff),
+                mode_file_bg: rgba(0x2f68f61c),
+                mode_file_text: rgba(0x2354d6ff),
+                mode_content_bg: rgba(0x7c3aed1a),
+                mode_content_text: rgba(0x6d28d9ff),
+                mode_clip_bg: rgba(0x0d94881a),
+                mode_clip_text: rgba(0x0f766eff),
+                mode_url_bg: rgba(0x0284c71a),
+                mode_url_text: rgba(0x0369a1ff),
+                mode_tool_bg: rgba(0xd977061a),
+                mode_tool_text: rgba(0xb45309ff),
             }
         }
     }
@@ -147,6 +236,32 @@ fn apply_theme_mode(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// 搜索输入实时识别出的上下文模式，用于在搜索栏展示动态模式徽章与图标反馈。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveQueryMode {
+    Default,
+    File,
+    Content,
+    Clipboard,
+    Url,
+    Tool,
+    WebSearch(String),
+}
+
+impl ActiveQueryMode {
+    fn tag_id(&self) -> usize {
+        match self {
+            Self::Default => 0,
+            Self::File => 1,
+            Self::Content => 2,
+            Self::Clipboard => 3,
+            Self::Url => 4,
+            Self::Tool => 5,
+            Self::WebSearch(_) => 6,
+        }
+    }
+}
+
 /// 设置面板分组标签。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SettingsTab {
@@ -154,6 +269,16 @@ pub(crate) enum SettingsTab {
     General,
     FileSearch,
     Data,
+}
+
+impl SettingsTab {
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::General => 0,
+            Self::FileSearch => 1,
+            Self::Data => 2,
+        }
+    }
 }
 
 /// 主窗口当前视图模式。
@@ -180,10 +305,16 @@ pub struct LauncherView {
     pub(crate) input_state: Entity<InputState>,
     pub(crate) exclude_dir_input: Entity<InputState>,
     query_seq: u64,
+    last_query_non_empty: bool,
     sync_results: Vec<SearchItem>,
     async_file_results: Vec<SearchItem>,
     results: Vec<SearchItem>,
+    /// 收起下拉框期间短暂保留的末帧结果快照，配合弹簧窗口高度同步淡出，避免折叠瞬间白屏闪断。
+    closing_results: Vec<SearchItem>,
+    closing_selected_index: usize,
     selected_index: usize,
+    /// 键盘导航后暂时屏蔽静态鼠标悬浮抢焦，待指针实际移动后再恢复悬停跟随。
+    pointer_hover_enabled: bool,
     is_scanning: bool,
     is_file_searching: bool,
     last_file_search_ms: Option<u64>,
@@ -193,6 +324,19 @@ pub struct LauncherView {
     clipboard_watcher_started: bool,
     hotkey_error: Option<SharedString>,
     pub(crate) status_toast: Option<SharedString>,
+    toast_seq: u64,
+    /// 动效世代计数器，用于精准触发入场/切换/选中条微动效。
+    show_epoch: u64,
+    dropdown_open_epoch: u64,
+    selection_epoch: u64,
+    view_transition_epoch: u64,
+    /// 窗口高度物理弹簧状态（支持连续键入实时重定向并保持动量）。
+    window_height_spring: SpringState,
+    window_height_target: f32,
+    window_height_last_step: Option<Instant>,
+    window_height_animating: bool,
+    #[cfg(target_os = "macos")]
+    top_anchored_window: Option<TopAnchoredWindow>,
     icon_cache: Entity<RetainAllImageCache>,
     scroll_handle: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -208,11 +352,10 @@ impl LauncherView {
         let focus_handle = cx.focus_handle();
         let input_state = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Link Start · 搜索应用、文件（f 词）、内容（g 词）、网址或算式")
+                .placeholder("Link Start · 输入应用、文件 (f)、正文 (g)、剪贴板 (cb)、网址或算式")
         });
         let exclude_dir_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("输入要排除的目录名（如 Movies），回车添加")
+            InputState::new(window, cx).placeholder("输入要排除的目录名（如 Movies），回车添加")
         });
 
         // 启动时默认聚焦顶部搜索框
@@ -238,9 +381,10 @@ impl LauncherView {
         });
 
         // 从 Dock / 任务栏直接重新激活窗口时同步可见状态（绝不在失焦时自动隐藏，避免 Windows 启动抖动）
-        let activation_sub = cx.observe_window_activation(window, |this, window, _cx| {
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.is_hidden = false;
+                cx.notify();
             }
         });
 
@@ -273,7 +417,7 @@ impl LauncherView {
             // 若在此处和 handle_key_down 同时响应回车，会导致同一按键执行两次（第二次会误打开重置后的首项）。
             // 因此 Enter 与 Cmd/Ctrl+Enter 统一由 handle_key_down 唯一处理。
             if matches!(event, InputEvent::Change) {
-                this.status_toast = None;
+                this.clear_toast();
                 let query = state.read(cx).value().to_string();
                 this.refresh_results(&query);
                 cx.notify();
@@ -297,7 +441,11 @@ impl LauncherView {
                         view.file_index_status = status;
                         if became_ready {
                             let query = view.input_state.read(cx).value().to_string();
-                            if FileQuery::parse(&query, view.config.file_search.mix_without_prefix)
+                            if !query.trim().is_empty()
+                                && FileQuery::parse(
+                                    &query,
+                                    view.config.file_search.mix_without_prefix,
+                                )
                                 .is_some()
                             {
                                 view.file_search.submit_query(view.query_seq, query);
@@ -311,7 +459,7 @@ impl LauncherView {
                         elapsed_ms,
                         ..
                     } => {
-                        if seq != view.query_seq {
+                        if seq != view.query_seq || !view.last_query_non_empty {
                             return;
                         }
                         view.async_file_results = items;
@@ -325,11 +473,7 @@ impl LauncherView {
         })
         .detach();
 
-        // 不使用窗口失焦自动隐藏：Windows 上 GPUI 的 WM_ACTIVATE 回调在启动阶段
-        // 会出现 active 抖动，导致窗口刚拉起就被误隐藏。隐藏统一由 Esc / 全局热键 /
-        // 内置命令通过 hide_window 显式控制。
-
-        // 后台线程扫描本机应用，不阻塞首屏拉起
+        // 后台线程扫描本机应用，不阻塞首屏拉起；若此时输入框仍为空，仅静默更新索引不弹下拉框
         let scan_rx = AppScanner::scan_in_background();
         cx.spawn(async move |this, cx| {
             if let Ok(apps) = scan_rx.recv().await {
@@ -337,12 +481,23 @@ impl LauncherView {
                     view.engine.update_provider_items(APPS_PROVIDER_ID, apps);
                     view.is_scanning = false;
                     let query = view.input_state.read(cx).value().to_string();
-                    view.refresh_results(&query);
+                    if !query.trim().is_empty() {
+                        view.refresh_results(&query);
+                    }
                     cx.notify();
                 });
             }
         })
         .detach();
+
+        let initial_height = if hotkey_warning.is_some() {
+            COMPACT_TOAST_HEIGHT
+        } else {
+            COMPACT_HEIGHT
+        };
+
+        #[cfg(target_os = "macos")]
+        let top_anchored_window = Self::extract_top_anchored_window(window);
 
         let mut view = Self {
             focus_handle,
@@ -356,10 +511,14 @@ impl LauncherView {
             input_state,
             exclude_dir_input,
             query_seq: 0,
+            last_query_non_empty: false,
             sync_results: Vec::new(),
             async_file_results: Vec::new(),
             results: Vec::new(),
+            closing_results: Vec::new(),
+            closing_selected_index: 0,
             selected_index: 0,
+            pointer_hover_enabled: true,
             is_scanning: true,
             is_file_searching: false,
             last_file_search_ms: None,
@@ -368,17 +527,231 @@ impl LauncherView {
             confirm_reset_config: false,
             clipboard_watcher_started: false,
             hotkey_error: None,
-            status_toast: hotkey_warning.map(SharedString::from),
+            status_toast: None,
+            toast_seq: 0,
+            show_epoch: 1,
+            dropdown_open_epoch: 0,
+            selection_epoch: 0,
+            view_transition_epoch: 0,
+            window_height_spring: SpringState {
+                position: initial_height,
+                velocity: 0.0,
+            },
+            window_height_target: initial_height,
+            window_height_last_step: None,
+            window_height_animating: false,
+            #[cfg(target_os = "macos")]
+            top_anchored_window,
             icon_cache: RetainAllImageCache::new(cx),
             scroll_handle: UniformListScrollHandle::new(),
             _subscriptions: vec![input_sub, exclude_sub, appearance_sub, activation_sub],
         };
+
+        if let Some(warning) = hotkey_warning {
+            view.set_toast(warning, cx);
+        }
 
         if view.config.clipboard_history_enabled {
             view.ensure_clipboard_watcher_started(cx);
         }
 
         view
+    }
+
+    #[cfg(target_os = "macos")]
+    fn extract_top_anchored_window(window: &Window) -> Option<TopAnchoredWindow> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::AppKit(appkit) => unsafe {
+                TopAnchoredWindow::from_ns_view(appkit.ns_view.as_ptr())
+            },
+            _ => None,
+        }
+    }
+
+    /// 设置自动淡出消失的瞬态提示条；在紧凑栏模式下会自动展开提示带并在到期后平滑收起。
+    pub(crate) fn set_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let my_seq = self.toast_seq;
+        self.status_toast = Some(msg.into());
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_AUTO_DISMISS).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_seq == my_seq {
+                    view.status_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_toast(&mut self) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.status_toast = None;
+    }
+
+    /// 根据当前视图模式、输入状态和结果数量计算目标窗口高度。
+    fn desired_window_height(&self, cx: &Context<Self>) -> f32 {
+        match self.view_mode {
+            ViewMode::Settings(_) => SETTINGS_WINDOW_HEIGHT,
+            ViewMode::RecordingHotkey { .. } => HOTKEY_WINDOW_HEIGHT,
+            ViewMode::Search => {
+                let has_query = !self.input_state.read(cx).value().trim().is_empty();
+                if !has_query {
+                    if self.status_toast.is_some() {
+                        COMPACT_TOAST_HEIGHT
+                    } else {
+                        COMPACT_HEIGHT
+                    }
+                } else if self.results.is_empty() {
+                    SEARCH_BAR_HEIGHT + 2.0 + 1.0 + EMPTY_BODY_HEIGHT + FOOTER_HEIGHT
+                } else {
+                    let visible_rows = self.results.len().min(MAX_VISIBLE_ROWS) as f32;
+                    let list_h = visible_rows * ROW_OUTER_HEIGHT + LIST_VERTICAL_PADDING;
+                    SEARCH_BAR_HEIGHT + 2.0 + 1.0 + list_h + FOOTER_HEIGHT
+                }
+            }
+        }
+    }
+
+    /// 将当前期望窗口高度同步到弹簧控制器；`snap = true` 时立即到位（如隐藏复位）。
+    pub(crate) fn sync_window_height(
+        &mut self,
+        snap: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.desired_window_height(cx);
+        let target_changed = (target - self.window_height_target).abs() >= 0.5;
+        self.window_height_target = target;
+
+        if snap || cx.reduce_motion() {
+            let needs_resize =
+                (self.window_height_spring.position - target).abs() >= 0.5 || snap;
+            self.window_height_spring = SpringState {
+                position: target,
+                velocity: 0.0,
+            };
+            self.window_height_animating = false;
+            self.window_height_last_step = None;
+            if target <= COMPACT_HEIGHT + 2.0 {
+                self.closing_results.clear();
+            }
+            if needs_resize {
+                self.apply_os_window_height(target, window, cx);
+            }
+            return;
+        }
+
+        if !target_changed && !self.window_height_animating {
+            return;
+        }
+
+        if !self.window_height_animating {
+            self.window_height_animating = true;
+            self.window_height_last_step = Some(Instant::now());
+            self.schedule_window_height_frame(window, cx);
+        }
+    }
+
+    fn schedule_window_height_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |this, window, cx| {
+            this.step_window_height(window, cx);
+        });
+    }
+
+    fn step_window_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.window_height_animating {
+            return;
+        }
+
+        let now = Instant::now();
+        let dt = self
+            .window_height_last_step
+            .map(|prev| now.duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.004, 0.045);
+        self.window_height_last_step = Some(now);
+
+        self.window_height_spring = WINDOW_HEIGHT_SPRING.step(
+            self.window_height_spring,
+            self.window_height_target,
+            dt,
+        );
+
+        let settled = WINDOW_HEIGHT_SPRING.is_settled(
+            self.window_height_spring,
+            self.window_height_target,
+            0.75,
+        );
+
+        if settled {
+            let final_h = self.window_height_target;
+            self.window_height_spring = SpringState {
+                position: final_h,
+                velocity: 0.0,
+            };
+            self.window_height_animating = false;
+            self.window_height_last_step = None;
+            let cleared_snapshot = !self.closing_results.is_empty() && final_h <= COMPACT_HEIGHT + 2.0;
+            if cleared_snapshot {
+                self.closing_results.clear();
+            }
+            self.apply_os_window_height(final_h, window, cx);
+            if cleared_snapshot {
+                cx.notify();
+            }
+        } else {
+            let next_h = self
+                .window_height_spring
+                .position
+                .clamp(COMPACT_HEIGHT, SETTINGS_WINDOW_HEIGHT + 24.0);
+            self.apply_os_window_height(next_h, window, cx);
+            if !self.closing_results.is_empty() {
+                cx.notify();
+            }
+            self.schedule_window_height_frame(window, cx);
+        }
+    }
+
+    /// 跨平台调整窗口尺寸：
+    /// - macOS：通过 `TopAnchoredWindow` 在主线程异步微任务中执行顶边锚定的 `NSWindow::setFrame:display:`，
+    ///   既避免在渲染借用期间触发重入 panic，又彻底消除 AppKit 默认底边锚定导致的搜索栏跳动；
+    /// - Windows / Linux：直接调用 `window.resize`（原生已保持左上角锚定）。
+    fn apply_os_window_height(
+        &mut self,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped_h = height.max(COMPACT_HEIGHT).round();
+
+        #[cfg(target_os = "macos")]
+        {
+            if self.top_anchored_window.is_none() {
+                self.top_anchored_window = Self::extract_top_anchored_window(window);
+            }
+            if let Some(top_win) = self.top_anchored_window.clone() {
+                cx.foreground_executor()
+                    .spawn(async move {
+                        top_win.set_content_size_top_anchored(
+                            f64::from(LAUNCHER_WIDTH),
+                            f64::from(clamped_h),
+                        );
+                    })
+                    .detach();
+                return;
+            }
+            let _ = (window, cx);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cx;
+            window.resize(size(px(LAUNCHER_WIDTH), px(clamped_h)));
+        }
     }
 
     /// 懒启动后台剪贴板监听（支持在设置界面动态开启/暂停而无需重启应用）。
@@ -470,7 +843,11 @@ impl LauncherView {
 
         if should_show {
             self.is_hidden = false;
+            self.show_epoch = self.show_epoch.wrapping_add(1);
             self.reset_and_focus(window, cx);
+            // 拉起时直接确保窗口处于干净紧凑栏尺寸，不出现残留下拉框
+            self.closing_results.clear();
+            self.sync_window_height(true, window, cx);
             // macOS 上 cx.hide() 隐藏了整个 NSApplication，必须先调用 cx.activate(true)
             // 把应用拉回前台，再通过 window.activate_window() 置顶并聚焦窗口。
             cx.activate(true);
@@ -481,13 +858,29 @@ impl LauncherView {
         }
     }
 
-    /// 重置搜索输入、选中首项并重新聚焦输入框。
+    /// 重置搜索输入、清零结果并重新聚焦输入框。
     pub fn reset_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.status_toast = None;
+        self.clear_toast();
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.refresh_results("");
         window.focus(&self.input_state.read(cx).focus_handle(cx), cx);
+    }
+
+    /// 以编程方式填充搜索词（用于空状态快捷建议按钮），立即触发检索并聚焦输入框。
+    fn apply_quick_query(
+        &mut self,
+        text: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = text.into();
+        self.clear_toast();
+        self.input_state
+            .update(cx, |state, cx| state.set_value(query.clone(), window, cx));
+        self.refresh_results(&query);
+        window.focus(&self.input_state.read(cx).focus_handle(cx), cx);
+        cx.notify();
     }
 
     fn hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -497,10 +890,14 @@ impl LauncherView {
         self.view_mode = ViewMode::Search;
         self.confirm_reset_config = false;
         self.is_hidden = true;
-        self.status_toast = None;
+        self.clear_toast();
+        self.closing_results.clear();
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.refresh_results("");
+        self.closing_results.clear();
+        // 隐藏时直接复位至紧凑搜索栏高度，保证下次热键唤起首帧即紧凑无闪动
+        self.sync_window_height(true, window, cx);
 
         // macOS 上仅调用 cx.hide()（NSApplication::hide）即可隐藏并归还焦点给前一个应用，
         // 若再调用 window.minimize_window() 会把窗口最小化进 Dock，导致热键无法正常唤起；
@@ -530,10 +927,11 @@ impl LauncherView {
             other => format!("外观主题：{}", other.display_name()),
         };
 
-        self.status_toast = Some(match save_err {
-            Some(err) => format!("{status}，但写入配置失败: {err}").into(),
-            None => status.into(),
-        });
+        let msg = match save_err {
+            Some(err) => format!("{status}，但写入配置失败: {err}"),
+            None => status,
+        };
+        self.set_toast(msg, cx);
         cx.notify();
     }
 
@@ -578,8 +976,9 @@ impl LauncherView {
             hm.pause();
         }
         self.view_mode = ViewMode::RecordingHotkey { return_to_settings };
+        self.view_transition_epoch = self.view_transition_epoch.wrapping_add(1);
         self.hotkey_error = None;
-        self.status_toast = None;
+        self.clear_toast();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -596,10 +995,11 @@ impl LauncherView {
         } else {
             ViewMode::Search
         };
+        self.view_transition_epoch = self.view_transition_epoch.wrapping_add(1);
         self.hotkey_error = None;
         if let Some(ref mut hm) = self.hotkey_manager {
             if let Err(err) = hm.resume() {
-                self.status_toast = Some(err.to_string().into());
+                self.set_toast(err.to_string(), cx);
             }
         }
         if return_to_settings {
@@ -621,7 +1021,7 @@ impl LauncherView {
             let msg: SharedString = "当前系统未启用全局快捷键管理器，无法注册".into();
             self.hotkey_error = Some(msg.clone());
             if !matches!(self.view_mode, ViewMode::RecordingHotkey { .. }) {
-                self.status_toast = Some(msg);
+                self.set_toast(msg, cx);
             }
             cx.notify();
             return;
@@ -648,13 +1048,13 @@ impl LauncherView {
                 } else {
                     ViewMode::Search
                 };
+                self.view_transition_epoch = self.view_transition_epoch.wrapping_add(1);
                 self.hotkey_error = None;
-                self.status_toast = Some(match save_err {
-                    Some(err) => {
-                        format!("快捷键已切换为 {label}，但写入配置失败: {err}").into()
-                    }
-                    None => format!("全局呼出快捷键已更换为 {label}").into(),
-                });
+                let msg = match save_err {
+                    Some(err) => format!("快捷键已切换为 {label}，但写入配置失败: {err}"),
+                    None => format!("全局呼出快捷键已更换为 {label}"),
+                };
+                self.set_toast(msg, cx);
                 if return_to_settings {
                     window.focus(&self.focus_handle, cx);
                 } else {
@@ -666,7 +1066,7 @@ impl LauncherView {
                 let msg: SharedString = err.to_string().into();
                 self.hotkey_error = Some(msg.clone());
                 if !matches!(self.view_mode, ViewMode::RecordingHotkey { .. }) {
-                    self.status_toast = Some(msg);
+                    self.set_toast(msg, cx);
                 }
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
@@ -714,6 +1114,37 @@ impl LauncherView {
 
     pub(crate) fn refresh_results(&mut self, query: &str) {
         self.query_seq = self.query_seq.wrapping_add(1);
+        let trimmed = query.trim();
+
+        // 输入为空时不展示下拉列表，保留退场快照以配合弹簧窗口高度平滑折回收起
+        if trimmed.is_empty() {
+            if self.last_query_non_empty && !self.results.is_empty() {
+                self.closing_results = self
+                    .results
+                    .iter()
+                    .take(MAX_VISIBLE_ROWS)
+                    .cloned()
+                    .collect();
+                self.closing_selected_index =
+                    self.selected_index.min(self.closing_results.len().saturating_sub(1));
+            }
+            self.last_query_non_empty = false;
+            self.sync_results.clear();
+            self.async_file_results.clear();
+            self.results.clear();
+            self.selected_index = 0;
+            self.is_file_searching = false;
+            self.last_file_search_ms = None;
+            self.file_search.cancel_pending();
+            return;
+        }
+
+        if !self.last_query_non_empty {
+            self.dropdown_open_epoch = self.dropdown_open_epoch.wrapping_add(1);
+        }
+        self.last_query_non_empty = true;
+        self.closing_results.clear();
+
         self.sync_results = self.engine.search(query, Some(self.config.max_results));
 
         let parsed_file = if self.config.file_search.enabled {
@@ -743,8 +1174,10 @@ impl LauncherView {
 
     /// 合并同步快路径结果与后台 L1/L2 文件结果（附带 Frecency 常用加权与去重）。
     fn merge_results(&mut self) {
-        let mut merged = Vec::with_capacity(self.sync_results.len() + self.async_file_results.len());
-        let mut seen_ids = HashSet::with_capacity(self.sync_results.len() + self.async_file_results.len());
+        let mut merged =
+            Vec::with_capacity(self.sync_results.len() + self.async_file_results.len());
+        let mut seen_ids =
+            HashSet::with_capacity(self.sync_results.len() + self.async_file_results.len());
 
         for item in &self.sync_results {
             if seen_ids.insert(item.id.clone()) {
@@ -771,22 +1204,48 @@ impl LauncherView {
 
         self.results = merged;
         self.selected_index = 0;
+        self.selection_epoch = self.selection_epoch.wrapping_add(1);
         if !self.results.is_empty() {
             self.scroll_handle
                 .scroll_to_item(0, ScrollStrategy::Nearest);
         }
     }
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn set_selected_index(
+        &mut self,
+        next: usize,
+        from_keyboard: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.results.is_empty() {
+            return;
+        }
+        let clamped = next.min(self.results.len() - 1);
+        if from_keyboard {
+            self.pointer_hover_enabled = false;
+        }
+        if self.selected_index != clamped {
+            self.selected_index = clamped;
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+            if from_keyboard {
+                self.scroll_handle
+                    .scroll_to_item(self.selected_index, ScrollStrategy::Nearest);
+            }
+            cx.notify();
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize, wrap: bool, cx: &mut Context<Self>) {
         if self.results.is_empty() {
             return;
         }
         let len = self.results.len() as isize;
-        let next = (self.selected_index as isize + delta).rem_euclid(len) as usize;
-        self.selected_index = next;
-        self.scroll_handle
-            .scroll_to_item(self.selected_index, ScrollStrategy::Nearest);
-        cx.notify();
+        let next = if wrap {
+            (self.selected_index as isize + delta).rem_euclid(len) as usize
+        } else {
+            (self.selected_index as isize + delta).clamp(0, len - 1) as usize
+        };
+        self.set_selected_index(next, true, cx);
     }
 
     fn persist_usage(&self) {
@@ -809,7 +1268,7 @@ impl LauncherView {
 
     pub(crate) fn trigger_rescan_apps_background(&mut self, cx: &mut Context<Self>) {
         self.is_scanning = true;
-        self.status_toast = Some("正在重新扫描本机应用…".into());
+        self.set_toast("正在重新扫描本机应用…", cx);
         let scan_rx = AppScanner::scan_in_background();
         cx.spawn(async move |this, cx| {
             if let Ok(apps) = scan_rx.recv().await {
@@ -817,9 +1276,11 @@ impl LauncherView {
                 let _ = this.update(cx, |view, cx| {
                     view.engine.update_provider_items(APPS_PROVIDER_ID, apps);
                     view.is_scanning = false;
-                    view.status_toast = Some(format!("已刷新 {count} 个本机应用").into());
+                    view.set_toast(format!("已刷新 {count} 个本机应用"), cx);
                     let query = view.input_state.read(cx).value().to_string();
-                    view.refresh_results(&query);
+                    if !query.trim().is_empty() {
+                        view.refresh_results(&query);
+                    }
                     cx.notify();
                 });
             }
@@ -858,12 +1319,15 @@ impl LauncherView {
         }
         self.re_register_all_providers();
         self.file_search.reload_config(&self.config);
-        self.status_toast = Some(match hotkey_err {
-            Some(err) => format!("配置已重载，但快捷键未生效: {err}").into(),
-            None => "已热重载配置、主题、快捷键、文件索引与外部插件".into(),
-        });
+        let msg = match hotkey_err {
+            Some(err) => format!("配置已重载，但快捷键未生效: {err}"),
+            None => "已热重载配置、主题、快捷键、文件索引与外部插件".to_string(),
+        };
+        self.set_toast(msg, cx);
         let query = self.input_state.read(cx).value().to_string();
-        self.refresh_results(&query);
+        if !query.trim().is_empty() {
+            self.refresh_results(&query);
+        }
         cx.notify();
     }
 
@@ -878,7 +1342,7 @@ impl LauncherView {
             Action::LaunchApp { path, args } => {
                 if let Err(err) = AppLauncher::launch_app(path, args) {
                     tracing::error!("启动应用失败 ({}): {err:#}", item.title);
-                    self.status_toast = Some(format!("启动失败: {}", item.title).into());
+                    self.set_toast(format!("启动失败: {}", item.title), cx);
                     should_hide = false;
                 } else {
                     self.engine.record_launch(&item.id);
@@ -888,7 +1352,7 @@ impl LauncherView {
             Action::OpenPath(path) => {
                 if let Err(err) = AppLauncher::open_path(path) {
                     tracing::error!("打开路径失败 ({}): {err:#}", path.display());
-                    self.status_toast = Some(format!("打开失败: {}", item.title).into());
+                    self.set_toast(format!("打开失败: {}", item.title), cx);
                     should_hide = false;
                 } else {
                     self.engine.record_launch(&item.id);
@@ -898,7 +1362,7 @@ impl LauncherView {
             Action::RevealInFileManager(path) => {
                 if let Err(err) = AppLauncher::reveal_in_file_manager(path) {
                     tracing::error!("定位路径失败 ({}): {err:#}", path.display());
-                    self.status_toast = Some(format!("定位失败: {}", item.title).into());
+                    self.set_toast(format!("定位失败: {}", item.title), cx);
                     should_hide = false;
                 } else {
                     self.engine.record_launch(&item.id);
@@ -913,18 +1377,18 @@ impl LauncherView {
             }
             Action::CopyToClipboard(text) => match Clipboard::copy_text(text) {
                 Ok(()) => {
-                    self.status_toast = Some(format!("已复制: {text}").into());
+                    self.set_toast(format!("已复制到剪贴板: {text}"), cx);
                 }
                 Err(err) => {
                     tracing::error!("复制剪贴板失败: {err:#}");
-                    self.status_toast = Some("复制剪贴板失败".into());
+                    self.set_toast("复制剪贴板失败", cx);
                     should_hide = false;
                 }
             },
             Action::RunCommand { program, args } => {
                 if let Err(err) = AppLauncher::run_command(program, args) {
                     tracing::error!("执行命令失败 ({program}): {err:#}");
-                    self.status_toast = Some(format!("命令执行失败: {program}").into());
+                    self.set_toast(format!("命令执行失败: {program}"), cx);
                     should_hide = false;
                 } else {
                     self.engine.record_launch(&item.id);
@@ -940,9 +1404,9 @@ impl LauncherView {
                     if self.config.file_search.enabled {
                         self.file_index_status = FileIndexStatus::Indexing;
                         self.file_search.rebuild_index();
-                        self.status_toast = Some("正在后台重建本地文件索引…".into());
+                        self.set_toast("正在后台重建本地文件索引…", cx);
                     } else {
-                        self.status_toast = Some("本地文件索引已在配置中禁用".into());
+                        self.set_toast("本地文件索引已在配置中禁用", cx);
                     }
                     should_hide = false;
                 }
@@ -967,11 +1431,11 @@ impl LauncherView {
                         let _ = st.ensure_dirs();
                         if let Err(err) = AppLauncher::open_directory(st.data_dir()) {
                             tracing::error!("打开配置目录失败: {err:#}");
-                            self.status_toast = Some("打开配置目录失败".into());
+                            self.set_toast("打开配置目录失败", cx);
                             should_hide = false;
                         }
                     } else {
-                        self.status_toast = Some("无法定位配置目录".into());
+                        self.set_toast("无法定位配置目录", cx);
                         should_hide = false;
                     }
                 }
@@ -980,7 +1444,7 @@ impl LauncherView {
                         guard.clear();
                     }
                     self.persist_clipboard_history();
-                    self.status_toast = Some("已清空剪贴板历史".into());
+                    self.set_toast("已清空剪贴板历史", cx);
                     let query = self.input_state.read(cx).value().to_string();
                     self.refresh_results(&query);
                     should_hide = false;
@@ -1006,21 +1470,22 @@ impl LauncherView {
         self.launch_index(self.selected_index, window, cx);
     }
 
-    /// 执行当前选中项的副动作（`Cmd/Ctrl + Enter`：在文件管理器中定位高亮文件/应用）。
-    fn launch_secondary_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.results.get(self.selected_index).cloned() else {
+    /// 执行指定索引项的副动作（`Cmd/Ctrl + Enter` 或行内快捷按钮：定位文件/复制链接/打开链接）。
+    fn launch_secondary_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.results.get(idx).cloned() else {
             return;
         };
 
-        let target_action = item.secondary_action.clone().or_else(|| {
-            Self::extract_item_path(&item).map(Action::RevealInFileManager)
-        });
+        let target_action = item
+            .secondary_action
+            .clone()
+            .or_else(|| Self::extract_item_path(&item).map(Action::RevealInFileManager));
 
         match target_action {
             Some(Action::RevealInFileManager(path)) => {
                 if let Err(err) = AppLauncher::reveal_in_file_manager(&path) {
                     tracing::error!("定位路径失败 ({}): {err:#}", path.display());
-                    self.status_toast = Some(format!("定位失败: {}", item.title).into());
+                    self.set_toast(format!("定位失败: {}", item.title), cx);
                     cx.notify();
                 } else {
                     self.engine.record_launch(&item.id);
@@ -1037,34 +1502,44 @@ impl LauncherView {
             }
             Some(Action::CopyToClipboard(text)) => {
                 match Clipboard::copy_text(&text) {
-                    Ok(()) => self.status_toast = Some(format!("已复制: {text}").into()),
+                    Ok(()) => self.set_toast(format!("已复制: {text}"), cx),
                     Err(err) => {
                         tracing::error!("复制剪贴板失败: {err:#}");
-                        self.status_toast = Some("复制剪贴板失败".into());
+                        self.set_toast("复制剪贴板失败", cx);
                     }
                 }
                 cx.notify();
             }
-            _ => self.launch_selected(window, cx),
+            _ => self.launch_index(idx, window, cx),
         }
     }
 
-    /// 复制当前选中文件/应用的完整本地路径（`Cmd/Ctrl + Shift + C`）。
+    fn launch_secondary_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.launch_secondary_index(self.selected_index, window, cx);
+    }
+
+    /// 复制当前选中项的完整本地路径，若非路径条目则回退复制链接或结果文本（`Cmd/Ctrl + Shift + C`）。
     fn copy_selected_path(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(item) = self.results.get(self.selected_index) else {
             return false;
         };
-        let Some(path) = Self::extract_item_path(item) else {
-            return false;
+        let (label, value) = if let Some(path) = Self::extract_item_path(item) {
+            ("路径", path.to_string_lossy().into_owned())
+        } else {
+            match &item.action {
+                Action::OpenUrl(url) => ("链接", url.clone()),
+                Action::CopyToClipboard(text) => ("内容", text.clone()),
+                _ => ("标题", item.title.clone()),
+            }
         };
-        let path_str = path.to_string_lossy().into_owned();
-        match Clipboard::copy_text(&path_str) {
+
+        match Clipboard::copy_text(&value) {
             Ok(()) => {
-                self.status_toast = Some(format!("已复制路径: {path_str}").into());
+                self.set_toast(format!("已复制{label}: {value}"), cx);
             }
             Err(err) => {
-                tracing::error!("复制路径失败: {err:#}");
-                self.status_toast = Some("复制路径失败".into());
+                tracing::error!("复制{label}失败: {err:#}");
+                self.set_toast(format!("复制{label}失败"), cx);
             }
         }
         cx.notify();
@@ -1079,6 +1554,117 @@ impl LauncherView {
                 Some(Action::OpenPath(p) | Action::RevealInFileManager(p)) => Some(p.clone()),
                 _ => None,
             },
+        }
+    }
+
+    fn detect_active_mode(&self, query: &str) -> ActiveQueryMode {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return ActiveQueryMode::Default;
+        }
+        let lower = trimmed.to_lowercase();
+
+        if matches!(lower.as_str(), "cb" | "clip" | "剪贴板")
+            || trimmed
+                .split_once(char::is_whitespace)
+                .is_some_and(|(p, _)| matches!(p.to_lowercase().as_str(), "cb" | "clip" | "剪贴板"))
+        {
+            return ActiveQueryMode::Clipboard;
+        }
+
+        if let Some(parsed) = FileQuery::parse(trimmed, false) {
+            return match parsed.mode {
+                FileQueryMode::Content => ActiveQueryMode::Content,
+                FileQueryMode::FileName => ActiveQueryMode::File,
+            };
+        }
+        if let Some((prefix, _)) = trimmed.split_once(char::is_whitespace) {
+            match prefix.to_lowercase().as_str() {
+                "f" | "file" | "文件" => return ActiveQueryMode::File,
+                "g" | "grep" | "内容" => return ActiveQueryMode::Content,
+                _ => {}
+            }
+            if let Some(tpl) = self
+                .config
+                .search_templates
+                .iter()
+                .find(|t| t.prefix.eq_ignore_ascii_case(prefix))
+            {
+                return ActiveQueryMode::WebSearch(tpl.name.clone());
+            }
+        }
+
+        if detect_url(trimmed).is_some()
+            || self
+                .results
+                .first()
+                .is_some_and(|item| item.badge.as_deref() == Some("网址"))
+        {
+            return ActiveQueryMode::Url;
+        }
+
+        if self
+            .results
+            .first()
+            .is_some_and(|item| item.id.starts_with("calc:") || item.id.starts_with("dev:"))
+        {
+            return ActiveQueryMode::Tool;
+        }
+
+        ActiveQueryMode::Default
+    }
+
+    /// 捕获阶段拦截被单行 `InputState` 静默吞掉且不与输入法冲突的导航键（PageUp/PageDown/Alt+↑↓/Tab）。
+    fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view_mode != ViewMode::Search {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control;
+        let cmd = event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
+        let alt = event.keystroke.modifiers.alt;
+
+        if alt && !cmd && !ctrl {
+            match key {
+                "up" if !self.results.is_empty() => {
+                    self.set_selected_index(0, true, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" if !self.results.is_empty() => {
+                    self.set_selected_index(self.results.len() - 1, true, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if !cmd && !ctrl && !alt {
+            match key {
+                "pageup" if !self.results.is_empty() => {
+                    self.move_selection(-5, false, cx);
+                    cx.stop_propagation();
+                }
+                "pagedown" if !self.results.is_empty() => {
+                    self.move_selection(5, false, cx);
+                    cx.stop_propagation();
+                }
+                "tab" => {
+                    if !self.results.is_empty() {
+                        self.move_selection(if shift { -1 } else { 1 }, true, cx);
+                    }
+                    // 始终阻止 Tab 把焦点切离顶部搜索输入框
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1105,6 +1691,26 @@ impl LauncherView {
                     cx.stop_propagation();
                     return;
                 }
+                if (cmd || ctrl) && !shift {
+                    match key {
+                        "1" => {
+                            self.select_settings_tab(SettingsTab::General, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "2" => {
+                            self.select_settings_tab(SettingsTab::FileSearch, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "3" => {
+                            self.select_settings_tab(SettingsTab::Data, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if key == "escape" && !cmd && !ctrl && !shift {
                     let exclude_val = self.exclude_dir_input.read(cx).value().to_string();
                     if !exclude_val.is_empty() {
@@ -1128,7 +1734,7 @@ impl LauncherView {
             return;
         }
 
-        // Cmd/Ctrl + Shift + C：复制当前选中文件或应用的完整本地路径
+        // Cmd/Ctrl + Shift + C：复制当前选中项的完整本地路径或值
         if (cmd || ctrl) && shift && key.eq_ignore_ascii_case("c") {
             if self.copy_selected_path(cx) {
                 cx.stop_propagation();
@@ -1136,9 +1742,9 @@ impl LauncherView {
             }
         }
 
-        // Cmd/Ctrl + Enter：在系统文件管理器中定位当前选中文件或应用
+        // Cmd/Ctrl + Enter：执行副动作（在文件管理器定位 / 复制链接等）
         if (cmd || ctrl) && !shift && key == "enter" {
-            if !event.is_held {
+            if !event.is_held && !self.results.is_empty() {
                 self.launch_secondary_selected(window, cx);
             }
             cx.stop_propagation();
@@ -1146,7 +1752,7 @@ impl LauncherView {
         }
 
         // 支持 Cmd/Ctrl + 1..9 快捷直达前 9 条结果
-        if (cmd || ctrl) && key.len() == 1 {
+        if (cmd || ctrl) && !shift && key.len() == 1 {
             if let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10)) {
                 if (1..=9).contains(&digit) {
                     let target_idx = (digit - 1) as usize;
@@ -1163,15 +1769,19 @@ impl LauncherView {
 
         match (key, ctrl) {
             ("down", false) | ("n", true) => {
-                self.move_selection(1, cx);
+                if !self.results.is_empty() {
+                    self.move_selection(1, true, cx);
+                }
                 cx.stop_propagation();
             }
             ("up", false) | ("p", true) => {
-                self.move_selection(-1, cx);
+                if !self.results.is_empty() {
+                    self.move_selection(-1, true, cx);
+                }
                 cx.stop_propagation();
             }
             ("enter", false) => {
-                if !event.is_held {
+                if !event.is_held && !self.results.is_empty() {
                     self.launch_selected(window, cx);
                 }
                 cx.stop_propagation();
@@ -1190,6 +1800,66 @@ impl LauncherView {
         }
     }
 
+    fn render_keycap(label: impl Into<SharedString>, palette: UiPalette) -> AnyElement {
+        div()
+            .px(px(5.))
+            .py(px(1.5))
+            .rounded(px(4.))
+            .bg(palette.keycap_bg)
+            .border_1()
+            .border_color(palette.keycap_border)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.keycap_text)
+            .child(label.into())
+            .into_any_element()
+    }
+
+    fn render_mode_pill(mode: &ActiveQueryMode, palette: UiPalette) -> Option<AnyElement> {
+        let (label, bg, fg): (SharedString, Rgba, Rgba) = match mode {
+            ActiveQueryMode::Default => return None,
+            ActiveQueryMode::File => ("文件".into(), palette.mode_file_bg, palette.mode_file_text),
+            ActiveQueryMode::Content => (
+                "正文".into(),
+                palette.mode_content_bg,
+                palette.mode_content_text,
+            ),
+            ActiveQueryMode::Clipboard => (
+                "剪贴板".into(),
+                palette.mode_clip_bg,
+                palette.mode_clip_text,
+            ),
+            ActiveQueryMode::Url => ("网址".into(), palette.mode_url_bg, palette.mode_url_text),
+            ActiveQueryMode::Tool => ("工具".into(), palette.mode_tool_bg, palette.mode_tool_text),
+            ActiveQueryMode::WebSearch(name) => (
+                format!("搜索 · {name}").into(),
+                palette.mode_url_bg,
+                palette.mode_url_text,
+            ),
+        };
+
+        Some(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py(px(2.))
+                .rounded(px(6.))
+                .bg(bg)
+                .border_1()
+                .border_color(fg.opacity(0.28))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(label)
+                .with_animation(
+                    ("mode-pill", mode.tag_id()),
+                    Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta).ml(px((1.0 - delta) * -4.0)),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_hotkey_recorder(&self, palette: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let current_label = self.current_hotkey_label();
         let current_spec = self.current_hotkey_spec();
@@ -1205,8 +1875,8 @@ impl LauncherView {
                     .and_then(HotkeyManager::parse_hotkey)
                     == HotkeyManager::parse_hotkey(spec);
                 let spec_owned = spec.to_string();
-                let is_default = HotkeyManager::parse_hotkey(spec)
-                    == Some(HotkeyManager::default_hotkey());
+                let is_default =
+                    HotkeyManager::parse_hotkey(spec) == Some(HotkeyManager::default_hotkey());
 
                 div()
                     .id(("hotkey-preset", idx))
@@ -1226,6 +1896,7 @@ impl LauncherView {
                     })
                     .cursor_pointer()
                     .hover(move |s| s.bg(palette.pill_hover_bg).border_color(palette.accent))
+                    .active(move |s| s.bg(palette.pill_active_bg))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_hotkey_spec(&spec_owned, is_default, window, cx);
                     }))
@@ -1248,6 +1919,7 @@ impl LauncherView {
                                 el.child(
                                     div()
                                         .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.accent)
                                         .child("当前"),
                                 )
@@ -1277,7 +1949,7 @@ impl LauncherView {
                     window.focus(&this.focus_handle, cx);
                 }),
             )
-            // 实时按键录制框
+            // 实时按键录制框（呼吸脉冲指示灯）
             .child(
                 div()
                     .w_full()
@@ -1294,10 +1966,30 @@ impl LauncherView {
                     .gap_1()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child("正在监听键盘 · 请直接按下新的组合键"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(8.))
+                                    .h(px(8.))
+                                    .rounded_full()
+                                    .bg(palette.accent)
+                                    .with_animation(
+                                        "hotkey-listen-pulse",
+                                        Animation::new(Duration::from_millis(1200))
+                                            .repeat()
+                                            .with_easing(pulsating_between(0.3, 1.0)),
+                                        |el, alpha| el.opacity(alpha),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .child("正在监听键盘 · 请直接按下新的组合键"),
+                            ),
                     )
                     .child(
                         div()
@@ -1321,7 +2013,13 @@ impl LauncherView {
                         .border_color(palette.error_border)
                         .text_xs()
                         .text_color(palette.error_text)
-                        .child(err),
+                        .child(err)
+                        .with_animation(
+                            "hotkey-error-in",
+                            Animation::new(Duration::from_millis(150))
+                                .with_easing(ease_out_quint()),
+                            |el, t| el.opacity(t),
+                        ),
                 )
             })
             // 一键常用预设
@@ -1338,13 +2036,7 @@ impl LauncherView {
                             .text_color(palette.text_secondary)
                             .child("常用预设（点击直接切换）："),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(preset_chips),
-                    ),
+                    .child(div().flex().flex_wrap().gap_2().children(preset_chips)),
             )
             // 底部操作按钮
             .child(
@@ -1369,6 +2061,7 @@ impl LauncherView {
                             .hover(move |s| {
                                 s.bg(palette.pill_hover_bg).border_color(palette.accent)
                             })
+                            .active(move |s| s.bg(palette.pill_active_bg))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reset_hotkey_to_default(window, cx);
                             }))
@@ -1389,60 +2082,97 @@ impl LauncherView {
                             .hover(move |s| {
                                 s.bg(palette.pill_hover_bg).text_color(palette.text_primary)
                             })
+                            .active(move |s| s.bg(palette.pill_active_bg))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cancel_hotkey_recorder(window, cx);
                             }))
                             .child("取消 (Esc)"),
                     ),
             )
+            .with_animation(
+                ("hotkey-view-in", self.view_transition_epoch as usize),
+                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(t).pt(px(12.0 + (1.0 - t) * 6.0)),
+            )
     }
 
-    fn render_fallback_badge(icon_name: IconName, palette: UiPalette) -> AnyElement {
+    fn render_fallback_badge(
+        icon_name: IconName,
+        is_selected: bool,
+        palette: UiPalette,
+    ) -> AnyElement {
         div()
-            .w(px(28.))
-            .h(px(28.))
-            .rounded(px(6.))
-            .bg(palette.badge_bg)
+            .w(px(30.))
+            .h(px(30.))
+            .rounded(px(7.))
+            .bg(if is_selected {
+                palette.badge_selected_bg
+            } else {
+                palette.badge_bg
+            })
             .flex()
             .items_center()
             .justify_center()
-            .text_color(palette.badge_icon)
+            .text_color(if is_selected {
+                palette.accent
+            } else {
+                palette.badge_icon
+            })
             .child(Icon::new(icon_name))
             .into_any_element()
     }
 
-    fn render_item_icon(&self, item: &SearchItem, palette: UiPalette) -> AnyElement {
+    fn render_item_icon(
+        &self,
+        item: &SearchItem,
+        is_selected: bool,
+        palette: UiPalette,
+    ) -> AnyElement {
         match &item.icon {
             IconSource::FilePath(path) if is_gpui_supported_image(path) => img(path.clone())
-                .w(px(28.))
-                .h(px(28.))
-                .rounded(px(6.))
+                .w(px(30.))
+                .h(px(30.))
+                .rounded(px(7.))
                 .object_fit(ObjectFit::Contain)
                 .image_cache(&self.icon_cache)
-                .with_loading(move || Self::render_fallback_badge(IconName::SquareTerminal, palette))
+                .with_loading(move || {
+                    Self::render_fallback_badge(IconName::SquareTerminal, is_selected, palette)
+                })
                 .with_fallback(move || {
-                    Self::render_fallback_badge(IconName::SquareTerminal, palette)
+                    Self::render_fallback_badge(IconName::SquareTerminal, is_selected, palette)
                 })
                 .into_any_element(),
             IconSource::Builtin(name) if name == "globe" => {
-                Self::render_fallback_badge(IconName::Globe, palette)
+                Self::render_fallback_badge(IconName::Globe, is_selected, palette)
             }
             IconSource::Builtin(name) if name == "calculator" => {
-                Self::render_fallback_badge(IconName::Copy, palette)
+                Self::render_fallback_badge(IconName::Copy, is_selected, palette)
             }
             IconSource::Builtin(name) if name == "settings" => {
-                Self::render_fallback_badge(IconName::Settings, palette)
+                Self::render_fallback_badge(IconName::Settings, is_selected, palette)
             }
             IconSource::Builtin(name) if name == "folder" => {
-                Self::render_fallback_badge(IconName::Folder, palette)
+                Self::render_fallback_badge(IconName::Folder, is_selected, palette)
             }
             IconSource::Builtin(name) if name == "file" => {
-                Self::render_fallback_badge(IconName::File, palette)
+                Self::render_fallback_badge(IconName::File, is_selected, palette)
             }
             IconSource::FilePath(_) | IconSource::Rgba { .. } | IconSource::Builtin(_) => {
-                Self::render_fallback_badge(IconName::SquareTerminal, palette)
+                Self::render_fallback_badge(IconName::SquareTerminal, is_selected, palette)
             }
-            IconSource::None => Self::render_fallback_badge(IconName::Search, palette),
+            IconSource::None => Self::render_fallback_badge(IconName::Search, is_selected, palette),
+        }
+    }
+
+    fn primary_action_hint(item: &SearchItem) -> &'static str {
+        match &item.action {
+            Action::LaunchApp { .. } => "启动",
+            Action::OpenPath(_) => "打开",
+            Action::RevealInFileManager(_) => "定位",
+            Action::OpenUrl(_) => "访问",
+            Action::CopyToClipboard(_) => "复制",
+            Action::RunCommand { .. } | Action::Internal(_) => "执行",
+            Action::Noop => "查看",
         }
     }
 
@@ -1450,10 +2180,11 @@ impl LauncherView {
         &self,
         idx: usize,
         item: &SearchItem,
+        is_selected: bool,
+        interactive: bool,
         palette: UiPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_selected = idx == self.selected_index;
         let bg = if is_selected {
             palette.row_selected_bg
         } else {
@@ -1467,7 +2198,10 @@ impl LauncherView {
 
         let subtitle: SharedString = item.subtitle.clone().unwrap_or_default().into();
         let title: SharedString = item.title.clone().into();
-        let icon_element = self.render_item_icon(item, palette);
+        let icon_element = self.render_item_icon(item, is_selected, palette);
+        let has_secondary_reveal = Self::extract_item_path(item).is_some();
+        let secondary_is_copy = matches!(item.secondary_action, Some(Action::CopyToClipboard(_)));
+        let secondary_is_open_url = matches!(item.secondary_action, Some(Action::OpenUrl(_)));
 
         let kind_label: SharedString = if let Some(ref badge) = item.badge {
             badge.clone().into()
@@ -1488,77 +2222,338 @@ impl LauncherView {
             .into()
         };
         let shortcut_hint: Option<SharedString> = if idx < 9 {
-            Some(format!("⌘{}", idx + 1).into())
+            if cfg!(target_os = "macos") {
+                Some(format!("⌘{}", idx + 1).into())
+            } else {
+                Some(format!("^{}", idx + 1).into())
+            }
         } else {
             None
         };
 
-        div()
+        // 左侧焦点光条：切换选中项时以 ease_out_quint 弹性展开，提供清晰的视觉锚点
+        let accent_bar: AnyElement = if is_selected {
+            div()
+                .w(px(3.))
+                .rounded_full()
+                .bg(palette.accent)
+                .with_animation(
+                    ("sel-accent-bar", self.selection_epoch as usize),
+                    Animation::new(Duration::from_millis(145)).with_easing(ease_out_quint()),
+                    |el, t| el.h(px(8.0 + 16.0 * t)).opacity(0.35 + 0.65 * t),
+                )
+                .into_any_element()
+        } else {
+            div().w(px(3.)).h(px(24.)).into_any_element()
+        };
+
+        let mut row = div()
             .id(("result-row", idx))
-            .h(px(48.))
+            .h(px(ROW_INNER_HEIGHT))
             .w_full()
-            .px_3()
-            .rounded(px(8.))
+            .pl(px(6.))
+            .pr_3()
+            .rounded(px(9.))
             .bg(bg)
             .border_1()
             .border_color(border)
             .flex()
             .items_center()
-            .gap_3()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.launch_index(idx, window, cx);
-            }))
-            .child(icon_element)
+            .gap(px(10.));
+
+        if interactive {
+            row = row
+                .cursor_pointer()
+                .when(!is_selected, |el| {
+                    el.hover(move |s| s.bg(palette.row_hover_bg))
+                })
+                .active(move |s| s.bg(palette.row_active_bg))
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    if *hovered && this.pointer_hover_enabled && this.selected_index != idx {
+                        this.set_selected_index(idx, false, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.launch_index(idx, window, cx);
+                }));
+        }
+
+        let quick_secondary_btn: Option<AnyElement> =
+            if is_selected && interactive && (has_secondary_reveal || secondary_is_copy || secondary_is_open_url) {
+                let (icon_name, label) = if secondary_is_copy {
+                    (IconName::Copy, "复制")
+                } else if secondary_is_open_url {
+                    (IconName::ExternalLink, "打开")
+                } else {
+                    (IconName::FolderOpen, "定位")
+                };
+                Some(
+                    div()
+                        .id(("row-secondary-action", idx))
+                        .px_2()
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(palette.pill_bg)
+                        .border_1()
+                        .border_color(palette.pill_border)
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(palette.pill_text)
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(palette.pill_hover_bg)
+                                .border_color(palette.accent)
+                                .text_color(palette.text_primary)
+                        })
+                        .active(move |s| s.bg(palette.pill_active_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.launch_secondary_index(idx, window, cx);
+                        }))
+                        .child(Icon::new(icon_name))
+                        .child(label)
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+        let right_controls: AnyElement = if is_selected && interactive {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .children(quick_secondary_btn)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(palette.accent_soft)
+                        .border_1()
+                        .border_color(palette.row_selected_border)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent)
+                        .child(format!("↵ {}", Self::primary_action_hint(item))),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .px_2()
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .bg(palette.pill_bg)
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(kind_label),
+                )
+                .when_some(shortcut_hint, |el, hint| {
+                    el.child(Self::render_keycap(hint, palette))
+                })
+                .into_any_element()
+        };
+
+        div()
+            .h(px(ROW_OUTER_HEIGHT))
+            .w_full()
+            .py(px(2.))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
+                row.child(accent_bar)
+                    .child(icon_element)
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .truncate()
-                            .child(title),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .when(!subtitle.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .truncate()
+                                        .child(subtitle),
+                                )
+                            }),
                     )
-                    .when(!subtitle.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_secondary)
-                                .truncate()
-                                .child(subtitle),
-                        )
-                    }),
+                    .child(right_controls),
             )
+    }
+
+    fn render_empty_state(
+        &self,
+        query: &str,
+        palette: UiPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let trimmed = query.trim().to_string();
+        let file_query_preview = format!("f {trimmed}");
+        let grep_query_preview = format!("g {trimmed}");
+        let already_prefixed = trimmed
+            .split_once(char::is_whitespace)
+            .is_some_and(|(p, _)| {
+                matches!(
+                    p.to_lowercase().as_str(),
+                    "f" | "file" | "文件" | "g" | "grep" | "内容" | "cb" | "clip" | "剪贴板"
+                )
+            });
+
+        let headline: SharedString = if self.is_file_searching {
+            "正在高速检索本地文件…".into()
+        } else if self.is_scanning {
+            "正在后台索引本机应用…".into()
+        } else {
+            format!("未找到与 “{trimmed}” 匹配的应用、文件或命令").into()
+        };
+
+        let mut quick_chips: Vec<AnyElement> = Vec::new();
+        if !self.is_file_searching && !already_prefixed && !trimmed.is_empty() {
+            let f_val = file_query_preview.clone();
+            quick_chips.push(
+                Self::empty_action_chip(
+                    "empty-try-file",
+                    IconName::Folder,
+                    format!("搜文件名：{file_query_preview}"),
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.apply_quick_query(f_val.clone(), window, cx);
+                }))
+                .into_any_element(),
+            );
+            let g_val = grep_query_preview.clone();
+            quick_chips.push(
+                Self::empty_action_chip(
+                    "empty-try-grep",
+                    IconName::FileText,
+                    format!("搜正文：{grep_query_preview}"),
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.apply_quick_query(g_val.clone(), window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+        quick_chips.push(
+            Self::empty_action_chip("empty-try-cb", IconName::Copy, "剪贴板历史 (cb)", palette)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.apply_quick_query("cb", window, cx);
+                }))
+                .into_any_element(),
+        );
+        quick_chips.push(
+            Self::empty_action_chip("empty-open-settings", IconName::Settings, "偏好设置", palette)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_settings(SettingsTab::General, window, cx);
+                }))
+                .into_any_element(),
+        );
+
+        let leading_icon: AnyElement = if self.is_file_searching || self.is_scanning {
+            div()
+                .text_color(palette.accent)
+                .child(Icon::new(IconName::LoaderCircle))
+                .with_animation(
+                    "empty-searching-pulse",
+                    Animation::new(Duration::from_millis(900))
+                        .repeat()
+                        .with_easing(pulsating_between(0.35, 1.0)),
+                    |el, alpha| el.opacity(alpha),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .text_color(palette.text_muted)
+                .child(Icon::new(IconName::Search))
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .px_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .px_2()
-                            .py(px(2.))
-                            .rounded(px(5.))
-                            .bg(palette.pill_bg)
-                            .text_xs()
-                            .text_color(palette.text_secondary)
-                            .child(kind_label),
-                    )
-                    .when_some(shortcut_hint, |el, hint| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child(hint),
-                        )
-                    }),
+                    .text_sm()
+                    .text_color(palette.text_secondary)
+                    .child(leading_icon)
+                    .child(headline),
             )
+            .when(!quick_chips.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .children(quick_chips),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn empty_action_chip(
+        id: &'static str,
+        icon: IconName,
+        label: impl Into<SharedString>,
+        palette: UiPalette,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        div()
+            .id(id)
+            .px_2()
+            .py(px(4.))
+            .rounded(px(7.))
+            .bg(palette.pill_bg)
+            .border_1()
+            .border_color(palette.pill_border)
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(palette.pill_text)
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(palette.pill_hover_bg)
+                    .border_color(palette.accent)
+                    .text_color(palette.text_primary)
+            })
+            .active(move |s| s.bg(palette.pill_active_bg))
+            .child(div().text_color(palette.accent).child(Icon::new(icon)))
+            .child(label.into())
     }
 }
 
@@ -1570,18 +2565,39 @@ impl Focusable for LauncherView {
 
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 每次视图状态变更时同步目标窗口高度并平滑推进物理弹簧
+        self.sync_window_height(false, window, cx);
+
         let is_dark = resolve_theme_mode(self.config.theme, window.appearance()).is_dark();
         let palette = UiPalette::for_mode(is_dark);
 
+        let current_query = self.input_state.read(cx).value().to_string();
+        let has_query = !current_query.trim().is_empty();
+        let is_input_focused = self.input_state.read(cx).focus_handle(cx).is_focused(window);
+        let active_mode = self.detect_active_mode(&current_query);
+
+        // 搜索模式下仅在用户输入非空内容时展示下拉结果区；收起弹簧期间平滑淡出末帧快照
+        let show_search_dropdown = self.view_mode == ViewMode::Search && has_query;
+        let show_closing_drawer = self.view_mode == ViewMode::Search
+            && !has_query
+            && !self.closing_results.is_empty()
+            && self.window_height_spring.position > COMPACT_HEIGHT + 8.0;
+        let show_compact_toast = self.view_mode == ViewMode::Search
+            && !has_query
+            && !show_closing_drawer
+            && self.status_toast.is_some();
+        let show_full_footer = match self.view_mode {
+            ViewMode::Search => show_search_dropdown,
+            ViewMode::Settings(_) | ViewMode::RecordingHotkey { .. } => true,
+        };
+
         let count = self.results.len();
         let selected_item = self.results.get(self.selected_index);
-        let selected_has_path = selected_item
-            .and_then(Self::extract_item_path)
-            .is_some();
-        let selected_is_url = selected_item
-            .is_some_and(|item| matches!(item.action, Action::OpenUrl(_)));
-        let selected_secondary_is_url = selected_item
-            .is_some_and(|item| matches!(item.secondary_action, Some(Action::OpenUrl(_))));
+        let selected_has_path = selected_item.and_then(Self::extract_item_path).is_some();
+        let selected_is_url =
+            selected_item.is_some_and(|item| matches!(item.action, Action::OpenUrl(_)));
+        let selected_secondary_is_url =
+            selected_item.is_some_and(|item| matches!(item.secondary_action, Some(Action::OpenUrl(_))));
 
         let status_left: SharedString = match self.view_mode {
             ViewMode::RecordingHotkey { .. } => "录制模式 · 已临时暂停原全局快捷键".into(),
@@ -1608,8 +2624,8 @@ impl Render for LauncherView {
                         FileIndexStatus::Ready { count: idx_count } if idx_count > 0 => {
                             parts.push(format!("文件索引 {}", format_compact_count(idx_count)));
                         }
-                        FileIndexStatus::LoadingSnapshot => parts.push("正在加载文件快照…".into()),
-                        FileIndexStatus::Indexing => parts.push("正在后台构建文件索引…".into()),
+                        FileIndexStatus::LoadingSnapshot => parts.push("加载文件快照…".into()),
+                        FileIndexStatus::Indexing => parts.push("后台构建文件索引…".into()),
                         _ => {}
                     }
                     parts.join(" · ").into()
@@ -1621,43 +2637,95 @@ impl Render for LauncherView {
             ViewMode::RecordingHotkey { .. } => "按下组合键保存 · Esc 取消",
             ViewMode::Settings(_) => {
                 if cfg!(target_os = "macos") {
-                    "修改自动保存 · ⌘, 或 Esc 返回搜索"
+                    "⌘1-3 切换分组 · ⌘, 或 Esc 返回"
                 } else {
-                    "修改自动保存 · Ctrl+, 或 Esc 返回搜索"
+                    "Ctrl+1-3 切换分组 · Ctrl+, 或 Esc 返回"
                 }
             }
             ViewMode::Search => {
-                if selected_is_url {
+                if count == 0 {
                     if cfg!(target_os = "macos") {
-                        "↵ 默认浏览器打开 · ⌘↵ 复制链接 · ⌘, 设置 · Esc 隐藏"
+                        "Esc 清空 · ⌘, 设置"
                     } else {
-                        "↵ 默认浏览器打开 · Ctrl+↵ 复制链接 · Ctrl+, 设置 · Esc 隐藏"
+                        "Esc 清空 · Ctrl+, 设置"
+                    }
+                } else if selected_is_url {
+                    if cfg!(target_os = "macos") {
+                        "↵ 浏览器打开 · ⌘↵ 复制链接 · ↑↓/Tab 选择 · Esc 清空"
+                    } else {
+                        "↵ 浏览器打开 · Ctrl+↵ 复制链接 · ↑↓/Tab 选择 · Esc 清空"
                     }
                 } else if selected_secondary_is_url {
                     if cfg!(target_os = "macos") {
-                        "↵ 复制 · ⌘↵ 默认浏览器打开 · ⌘, 设置 · Esc 隐藏"
+                        "↵ 复制 · ⌘↵ 浏览器打开 · ↑↓/Tab 选择 · Esc 清空"
                     } else {
-                        "↵ 复制 · Ctrl+↵ 默认浏览器打开 · Ctrl+, 设置 · Esc 隐藏"
+                        "↵ 复制 · Ctrl+↵ 浏览器打开 · ↑↓/Tab 选择 · Esc 清空"
                     }
                 } else if selected_has_path {
                     if cfg!(target_os = "macos") {
-                        "↵ 打开 · ⌘↵ 定位访达 · ⇧⌘C 复制路径 · ⌘, 设置"
+                        "↵ 打开 · ⌘↵ 访达定位 · ⇧⌘C 复制路径 · Esc 清空"
                     } else {
-                        "↵ 打开 · Ctrl+↵ 定位目录 · Ctrl+Shift+C 复制路径 · Ctrl+, 设置"
+                        "↵ 打开 · Ctrl+↵ 定位目录 · Ctrl+Shift+C 复制路径 · Esc 清空"
                     }
                 } else if cfg!(target_os = "macos") {
-                    "↵ 执行 · ⌘1-9 直达 · ↑↓ 选择 · ⌘, 设置 · Esc 隐藏"
+                    "↵ 执行 · ⌘1-9 直达 · ↑↓/Tab 选择 · ⌘, 设置 · Esc 清空"
                 } else {
-                    "↵ 执行 · Ctrl+1-9 直达 · ↑↓ 选择 · Ctrl+, 设置 · Esc 隐藏"
+                    "↵ 执行 · Ctrl+1-9 直达 · ↑↓/Tab 选择 · Ctrl+, 设置 · Esc 清空"
                 }
             }
+        };
+
+        let header_has_bottom_divider =
+            show_search_dropdown || show_closing_drawer || show_compact_toast || self.view_mode != ViewMode::Search;
+
+        let search_leading_icon: AnyElement = if self.is_file_searching {
+            div()
+                .text_color(palette.accent)
+                .child(Icon::new(IconName::LoaderCircle))
+                .with_animation(
+                    "header-search-pulse",
+                    Animation::new(Duration::from_millis(850))
+                        .repeat()
+                        .with_easing(pulsating_between(0.35, 1.0)),
+                    |el, alpha| el.opacity(alpha),
+                )
+                .into_any_element()
+        } else {
+            let (icon_name, icon_color) = match active_mode {
+                ActiveQueryMode::File => (IconName::Folder, palette.mode_file_text),
+                ActiveQueryMode::Content => (IconName::FileText, palette.mode_content_text),
+                ActiveQueryMode::Clipboard => (IconName::Copy, palette.mode_clip_text),
+                ActiveQueryMode::Url | ActiveQueryMode::WebSearch(_) => {
+                    (IconName::Globe, palette.mode_url_text)
+                }
+                ActiveQueryMode::Tool => (IconName::SquareTerminal, palette.mode_tool_text),
+                ActiveQueryMode::Default => (
+                    IconName::Search,
+                    if is_input_focused || has_query {
+                        palette.accent
+                    } else {
+                        palette.text_secondary
+                    },
+                ),
+            };
+            div()
+                .text_color(icon_color)
+                .child(Icon::new(icon_name))
+                .into_any_element()
+        };
+
+        let mode_pill = if has_query {
+            Self::render_mode_pill(&active_mode, palette)
+        } else {
+            None
         };
 
         let header_el: AnyElement = match self.view_mode {
             ViewMode::RecordingHotkey { return_to_settings } => div()
                 .w_full()
+                .h(px(SEARCH_BAR_HEIGHT))
+                .flex_shrink_0()
                 .px_4()
-                .py_3()
                 .border_b_1()
                 .border_color(palette.divider)
                 .flex()
@@ -1665,9 +2733,15 @@ impl Render for LauncherView {
                 .justify_between()
                 .child(
                     div()
+                        .flex_1()
+                        .h_full()
                         .flex()
                         .items_center()
                         .gap_2()
+                        .window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.start_window_move();
+                        })
                         .child(
                             div()
                                 .text_color(palette.accent)
@@ -1693,7 +2767,12 @@ impl Render for LauncherView {
                         .text_xs()
                         .text_color(palette.pill_text)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(palette.pill_hover_bg).text_color(palette.text_primary))
+                        .hover(move |s| {
+                            s.bg(palette.pill_hover_bg)
+                                .border_color(palette.accent)
+                                .text_color(palette.text_primary)
+                        })
+                        .active(move |s| s.bg(palette.pill_active_bg))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.cancel_hotkey_recorder(window, cx);
                         }))
@@ -1703,35 +2782,93 @@ impl Render for LauncherView {
             ViewMode::Settings(tab) => self.render_settings_header(tab, palette, cx),
             ViewMode::Search => div()
                 .w_full()
+                .h(px(SEARCH_BAR_HEIGHT))
+                .flex_shrink_0()
                 .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(palette.divider)
+                .when(header_has_bottom_divider, |el| {
+                    el.border_b_1().border_color(palette.divider)
+                })
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(10.))
                 .child(
                     div()
-                        .text_color(palette.accent)
-                        .child(Icon::new(IconName::Search)),
+                        .w(px(28.))
+                        .h(px(28.))
+                        .flex_shrink_0()
+                        .rounded(px(8.))
+                        .bg(if has_query || is_input_focused {
+                            palette.accent_soft
+                        } else {
+                            palette.pill_bg
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.start_window_move();
+                        })
+                        .child(search_leading_icon),
                 )
+                .children(mode_pill)
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .text_base()
                         .child(Input::new(&self.input_state).appearance(false)),
                 )
+                // 非空时显示一键清空按钮（点击即收回紧凑搜索栏）
+                .when(has_query, |el| {
+                    el.child(
+                        div()
+                            .id("clear-search-button")
+                            .w(px(24.))
+                            .h(px(24.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(palette.pill_bg)
+                            .border_1()
+                            .border_color(palette.pill_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(palette.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(palette.pill_hover_bg)
+                                    .border_color(palette.accent)
+                                    .text_color(palette.text_primary)
+                            })
+                            .active(move |s| s.bg(palette.pill_active_bg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reset_and_focus(window, cx);
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::Close))
+                            .with_animation(
+                                ("clear-btn-in", self.dropdown_open_epoch as usize),
+                                Animation::new(Duration::from_millis(130))
+                                    .with_easing(ease_out_quint()),
+                                |btn, t| btn.opacity(t),
+                            ),
+                    )
+                })
+                // 紧凑搜索栏右侧：干净的偏好设置按钮（空态下顺带轻量提示 ⌘,）
                 .child(
                     div()
                         .id("open-settings-button")
+                        .h(px(28.))
                         .px_2()
-                        .py(px(4.))
-                        .rounded(px(6.))
+                        .flex_shrink_0()
+                        .rounded(px(7.))
                         .bg(palette.pill_bg)
                         .border_1()
                         .border_color(palette.pill_border)
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap(px(5.))
                         .text_xs()
                         .text_color(palette.pill_text)
                         .cursor_pointer()
@@ -1740,42 +2877,30 @@ impl Render for LauncherView {
                                 .border_color(palette.accent)
                                 .text_color(palette.text_primary)
                         })
+                        .active(move |s| s.bg(palette.pill_active_bg))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_settings(SettingsTab::General, window, cx);
                         }))
                         .child(Icon::new(IconName::Settings))
-                        .child("设置"),
+                        .when(!has_query, |el| {
+                            el.child(
+                                div()
+                                    .text_color(palette.text_muted)
+                                    .child(if cfg!(target_os = "macos") { "⌘," } else { "^," }),
+                            )
+                        }),
                 )
                 .into_any_element(),
         };
 
-        let body_el: AnyElement = match self.view_mode {
+        let body_el: Option<AnyElement> = match self.view_mode {
             ViewMode::RecordingHotkey { .. } => {
-                self.render_hotkey_recorder(palette, cx).into_any_element()
+                Some(self.render_hotkey_recorder(palette, cx).into_any_element())
             }
-            ViewMode::Settings(tab) => self.render_settings_body(tab, palette, cx),
-            ViewMode::Search => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .px_2()
-                .py_2()
-                .child(if count == 0 {
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(palette.text_muted)
-                        .child(if self.is_file_searching {
-                            "正在检索文件…"
-                        } else if self.is_scanning {
-                            "正在扫描本机应用…"
-                        } else {
-                            "未找到匹配的应用、文件或命令"
-                        })
-                        .into_any_element()
+            ViewMode::Settings(tab) => Some(self.render_settings_body(tab, palette, cx)),
+            ViewMode::Search if show_search_dropdown => {
+                let inner: AnyElement = if count == 0 {
+                    self.render_empty_state(&current_query, palette, cx)
                 } else {
                     uniform_list(
                         "link-start-results",
@@ -1785,7 +2910,15 @@ impl Render for LauncherView {
                                 range
                                     .filter_map(|idx| {
                                         let item = this.results.get(idx)?.clone();
-                                        Some(this.render_row(idx, &item, palette, cx))
+                                        let is_selected = idx == this.selected_index;
+                                        Some(this.render_row(
+                                            idx,
+                                            &item,
+                                            is_selected,
+                                            true,
+                                            palette,
+                                            cx,
+                                        ))
                                     })
                                     .collect()
                             },
@@ -1794,30 +2927,73 @@ impl Render for LauncherView {
                     .size_full()
                     .track_scroll(&self.scroll_handle)
                     .into_any_element()
-                })
-                .into_any_element(),
+                };
+
+                Some(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_2()
+                        .py_2()
+                        .overflow_hidden()
+                        .on_mouse_move(cx.listener(|this, _, _, _| {
+                            this.pointer_hover_enabled = true;
+                        }))
+                        .child(inner)
+                        .with_animation(
+                            ("dropdown-reveal", self.dropdown_open_epoch as usize),
+                            Animation::new(Duration::from_millis(180))
+                                .with_easing(ease_out_quint()),
+                            |el, t| el.opacity(t).pt(px(8.0 + (1.0 - t) * 6.0)),
+                        )
+                        .into_any_element(),
+                )
+            }
+            ViewMode::Search if show_closing_drawer => {
+                let fade = ((self.window_height_spring.position - COMPACT_HEIGHT) / 110.0)
+                    .clamp(0.0, 1.0);
+                let snapshot_rows: Vec<AnyElement> = self
+                    .closing_results
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        self.render_row(
+                            idx,
+                            item,
+                            idx == self.closing_selected_index,
+                            false,
+                            palette,
+                            cx,
+                        )
+                        .into_any_element()
+                    })
+                    .collect();
+
+                Some(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_2()
+                        .py_2()
+                        .overflow_hidden()
+                        .opacity(fade)
+                        .flex()
+                        .flex_col()
+                        .children(snapshot_rows)
+                        .into_any_element(),
+                )
+            }
+            ViewMode::Search => None,
         };
 
-        div()
-            .id("link-start-root")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(palette.surface)
-            .text_color(cx.theme().foreground)
-            .border_1()
-            .border_color(palette.outer_border)
-            .rounded(px(12.))
-            .overflow_hidden()
-            .child(header_el)
-            .child(body_el)
-            // 底部极简状态栏
-            .child(
+        let footer_el: Option<AnyElement> = if show_full_footer {
+            Some(
                 div()
                     .w_full()
-                    .h(px(34.))
+                    .h(px(FOOTER_HEIGHT))
+                    .flex_shrink_0()
                     .px_4()
                     .border_t_1()
                     .border_color(palette.divider)
@@ -1825,10 +3001,113 @@ impl Render for LauncherView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .text_xs()
                     .text_color(palette.text_secondary)
-                    .child(status_left)
-                    .child(footer_hints),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(self.status_toast.is_some(), |el| {
+                                el.text_color(palette.accent)
+                                    .font_weight(FontWeight::MEDIUM)
+                            })
+                            .truncate()
+                            .child(status_left),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(palette.text_muted)
+                            .child(footer_hints),
+                    )
+                    .with_animation(
+                        ("footer-reveal", self.dropdown_open_epoch as usize),
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t),
+                    )
+                    .into_any_element(),
+            )
+        } else if show_compact_toast {
+            let toast_text = self.status_toast.clone().unwrap_or_default();
+            Some(
+                div()
+                    .id("compact-toast-bar")
+                    .w_full()
+                    .h(px(COMPACT_TOAST_HEIGHT - COMPACT_HEIGHT))
+                    .flex_shrink_0()
+                    .px_4()
+                    .bg(palette.footer_bg)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_toast();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_color(palette.accent)
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(Icon::new(IconName::Info))
+                            .child(toast_text),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(palette.text_muted)
+                            .child("点击关闭"),
+                    )
+                    .with_animation(
+                        ("compact-toast-in", self.toast_seq as usize),
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let outer_border = if is_input_focused || has_query || self.view_mode != ViewMode::Search {
+            palette.outer_border_active
+        } else {
+            palette.outer_border
+        };
+
+        div()
+            .id("link-start-root")
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(palette.surface)
+            .text_color(cx.theme().foreground)
+            .border_1()
+            .border_color(outer_border)
+            .rounded(px(12.))
+            .overflow_hidden()
+            .child(header_el)
+            .children(body_el)
+            .children(footer_el)
+            .with_animation(
+                ("launcher-entrance", self.show_epoch as usize),
+                Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(0.65 + 0.35 * t),
             )
     }
 }

@@ -1,0 +1,57 @@
+//! 平台窗口几何辅助能力（主要用于 macOS 保持窗口顶边锚定、向下平滑展开/收起）。
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSView, NSWindow};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use std::ffi::c_void;
+
+    /// 持有底层 `NSWindow` 强引用的轻量句柄，用于在主线程执行顶边锚定的尺寸调整。
+    ///
+    /// AppKit 默认坐标系原点在屏幕左下角，GPUI 内置的 `Window::resize` 直接调用
+    /// `NSWindow::setContentSize:` 会导致窗口底边固定、顶边上下跳动；本句柄在调整
+    /// 内容区高度时显式锁定 `top = frame.origin.y + frame.size.height`，保证顶部搜索栏纹丝不动。
+    #[derive(Clone)]
+    pub struct TopAnchoredWindow {
+        ns_window: Retained<NSWindow>,
+    }
+
+    impl TopAnchoredWindow {
+        /// 从 `raw_window_handle::AppKitWindowHandle::ns_view` 指针提取所属 `NSWindow`。
+        ///
+        /// # Safety
+        /// `ns_view` 必须是当前主线程上有效且存活的 `NSView` 指针。
+        pub unsafe fn from_ns_view(ns_view: *mut c_void) -> Option<Self> {
+            let view = unsafe { (ns_view as *const NSView).as_ref()? };
+            let ns_window = view.window()?;
+            Some(Self { ns_window })
+        }
+
+        /// 保持窗口左上角（屏幕坐标顶边与左边）绝对不动，将内容区尺寸更新为 `width × height`。
+        pub fn set_content_size_top_anchored(&self, width: f64, height: f64) {
+            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            let current_frame = self.ns_window.frame();
+            let current_content = self.ns_window.contentRectForFrameRect(current_frame);
+            if (current_content.size.width - width).abs() < 0.25
+                && (current_content.size.height - height).abs() < 0.25
+            {
+                return;
+            }
+
+            let target_content = NSRect::new(current_content.origin, NSSize::new(width, height));
+            let target_frame = self.ns_window.frameRectForContentRect(target_content);
+            let top_y = current_frame.origin.y + current_frame.size.height;
+            let new_frame = NSRect::new(
+                NSPoint::new(current_frame.origin.x, top_y - target_frame.size.height),
+                target_frame.size,
+            );
+            self.ns_window.setFrame_display(new_frame, true);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use imp::TopAnchoredWindow;
