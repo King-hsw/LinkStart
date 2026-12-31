@@ -84,15 +84,24 @@ mod win32_visibility {
         unsafe { IsWindowVisible(hwnd as *mut c_void) != 0 }
     }
 
-    /// 去除 Windows 11 顶层窗口自带的圆角、外框描边与系统投影：
-    /// 本应用窗口采用透明背景 + 自绘 12px 圆角卡片，若保留系统圆角与描边会形成
-    /// 「外圈白边 + 内圈边框」的双重轮廓；系统投影围着「矩形窗口」绘制而非「圆角卡片」，
-    /// 会在卡片自身的柔和投影之外再套一圈矩形阴影轮廓，因此一并关闭，
-    /// 仅保留应用自绘的双层 BoxShadow。旧版 Windows 不支持该属性时调用失败可忽略。
+    /// 启动时对启动器窗口做一次性原生调整：
+    /// 1. 去除 Windows 11 顶层窗口自带的圆角、外框描边与系统投影：
+    ///    本应用窗口采用透明背景 + 自绘 12px 圆角卡片，若保留系统圆角与描边会形成
+    ///    「外圈白边 + 内圈边框」的双重轮廓；系统投影围着「矩形窗口」绘制而非「圆角卡片」，
+    ///    会在卡片自身的柔和投影之外再套一圈矩形阴影轮廓，因此一并关闭，
+    ///    仅保留应用自绘的双层 BoxShadow。旧版 Windows 不支持该属性时调用失败可忽略。
+    /// 2. 追加 `WS_EX_TOOLWINDOW` 扩展样式：声明为工具窗口，从根上声明不参与任务栏
+    ///    与 Alt+Tab。没有该样式时，窗口只要「可见且被激活」（如快捷键唤起后的
+    ///    `SW_SHOWNA` + `activate_window`），系统就会自动给它分配任务栏按钮；
+    ///    Raycast/Spotlight 类启动器均不占用任务栏，此处与之对齐。
+    ///    注意不要追加 `WS_EX_NOACTIVATE`，否则唤起后输入框无法获得键盘焦点。
     pub fn tune_launcher_window(hwnd: isize) {
         use windows_sys::Win32::Graphics::Dwm::{
             DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
             DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_TOOLWINDOW,
         };
 
         let hwnd = hwnd as *mut c_void;
@@ -100,6 +109,10 @@ mod win32_visibility {
         let border_color = DWMWA_COLOR_NONE;
         let nc_rendering = DWMNCRP_DISABLED;
         unsafe {
+            // 工具窗口样式：设置一次即可，隐藏/重新显示后依然生效
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style | WS_EX_TOOLWINDOW as usize) as isize);
+
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,
