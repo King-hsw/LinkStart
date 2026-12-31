@@ -318,8 +318,10 @@ pub struct LauncherView {
     pub(crate) template_name_input: Entity<InputState>,
     pub(crate) template_url_input: Entity<InputState>,
     pub(crate) editing_template_prefix: Option<String>,
-    /// 已被「搜索 · 名称」徽章吞掉的快捷搜索模板前缀；输入框此后只承载查询词。
-    active_search_prefix: Option<String>,
+    /// 已被模式徽章吞掉的查询前缀及对应模式（搜索模板 / 文件 / 正文 / 剪贴板）；输入框此后只承载查询词。
+    active_chip: Option<(String, ActiveQueryMode)>,
+    /// 退格还原前缀文本时置位，跳过下一次 Change 的前缀吞取，避免裸 `cb` 立即被重吞导致删不掉。
+    skip_prefix_consume: bool,
     query_seq: u64,
     last_query_non_empty: bool,
     sync_results: Vec<SearchItem>,
@@ -458,7 +460,12 @@ impl LauncherView {
             if matches!(event, InputEvent::Change) {
                 this.clear_toast();
                 let raw = state.read(cx).value().to_string();
-                if this.active_search_prefix.is_some() {
+                if this.skip_prefix_consume {
+                    // 退格刚还原的前缀文本：本次直接按原文刷新，不重新吞前缀
+                    this.skip_prefix_consume = false;
+                    this.refresh_results(&raw);
+                    cx.notify();
+                } else if this.active_chip.is_some() {
                     // 前缀已吞入模式徽章：输入框只承载查询词，检索时拼回 `<prefix> <词>`
                     let query = this.compose_query(&raw);
                     if query.trim().is_empty() {
@@ -467,11 +474,11 @@ impl LauncherView {
                         this.refresh_results(&query);
                     }
                 } else if !state.read(cx).is_composing() {
-                    if let Some((prefix, rest)) =
-                        consume_search_template_prefix(&this.config.search_templates, &raw)
+                    if let Some((prefix, mode, rest)) =
+                        consume_prefix_chip(&this.config.search_templates, &raw)
                     {
-                        // 命中模板前缀：吞掉 `<prefix> `，输入框只保留查询词（退格到空可还原前缀）
-                        this.active_search_prefix = Some(prefix);
+                        // 命中模式前缀：吞掉 `<prefix> `，输入框只保留查询词（退格到空可还原前缀）
+                        this.active_chip = Some((prefix, mode));
                         state.update(cx, |input, cx| input.set_value(&rest, window, cx));
                         let query = this.compose_query(&rest);
                         if query.trim().is_empty() {
@@ -607,7 +614,8 @@ impl LauncherView {
             template_name_input,
             template_url_input,
             editing_template_prefix: None,
-            active_search_prefix: None,
+            active_chip: None,
+            skip_prefix_consume: false,
             query_seq: 0,
             last_query_non_empty: false,
             sync_results: Vec::new(),
@@ -787,7 +795,7 @@ impl LauncherView {
             ViewMode::Settings(_) => SETTINGS_WINDOW_HEIGHT,
             ViewMode::RecordingHotkey { .. } => HOTKEY_WINDOW_HEIGHT,
             ViewMode::Search => {
-                let has_query = !self.effective_query(cx).trim().is_empty();
+                let has_query = self.has_active_query(cx);
                 if !has_query {
                     if self.status_toast.is_some() {
                         COMPACT_TOAST_HEIGHT
@@ -1061,19 +1069,24 @@ impl LauncherView {
     /// 重置搜索输入、清零结果并重新聚焦输入框。
     pub fn reset_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_toast();
-        self.active_search_prefix = None;
+        self.active_chip = None;
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.refresh_results("");
         window.focus(&self.input_state.read(cx).focus_handle(cx), cx);
     }
 
-    /// 组合被模式徽章吞掉的搜索模板前缀：`active_search_prefix` 存在且输入非空时拼回 `<prefix> <词>`。
+    /// 组合被模式徽章吞掉的前缀：`active_chip` 存在且输入非空时拼回 `<prefix> <词>`。
     pub(crate) fn compose_query(&self, raw: &str) -> String {
-        match &self.active_search_prefix {
-            Some(prefix) if !raw.trim().is_empty() => format!("{prefix} {raw}"),
+        match &self.active_chip {
+            Some((prefix, _)) if !raw.trim().is_empty() => format!("{prefix} {raw}"),
             _ => raw.to_string(),
         }
+    }
+
+    /// 徽章激活（已吞前缀）或已有查询词时为真；用于前缀命中瞬间立即显示模式徽章与下拉区。
+    fn has_active_query(&self, cx: &Context<Self>) -> bool {
+        self.active_chip.is_some() || !self.input_state.read(cx).value().trim().is_empty()
     }
 
     /// 供结果刷新与模式判定使用的实际查询词（含被徽章吞掉的前缀）。
@@ -1091,12 +1104,12 @@ impl LauncherView {
     ) {
         let query = text.into();
         self.clear_toast();
-        self.active_search_prefix = None;
-        // 快捷建议同样可能携带 `<prefix> <词>`：命中模板时把前缀吞进模式徽章
-        if let Some((prefix, rest)) =
-            consume_search_template_prefix(&self.config.search_templates, &query)
+        self.active_chip = None;
+        // 快捷建议同样可能携带 `<prefix> <词>`：命中模式前缀时把前缀吞进徽章
+        if let Some((prefix, mode, rest)) =
+            consume_prefix_chip(&self.config.search_templates, &query)
         {
-            self.active_search_prefix = Some(prefix);
+            self.active_chip = Some((prefix, mode));
             self.input_state
                 .update(cx, |state, cx| state.set_value(rest, window, cx));
         } else {
@@ -1117,7 +1130,7 @@ impl LauncherView {
         self.is_hidden = true;
         self.clear_toast();
         self.closing_results.clear();
-        self.active_search_prefix = None;
+        self.active_chip = None;
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.refresh_results("");
@@ -1884,12 +1897,13 @@ impl LauncherView {
         if !cmd && !ctrl && !alt {
             match key {
                 "backspace"
-                    if self.active_search_prefix.is_some()
+                    if self.active_chip.is_some()
                         && self.input_state.read(cx).value().is_empty()
                         && !self.input_state.read(cx).is_composing() =>
                 {
                     // 查询词已删空：把吞进徽章的前缀还原成可编辑文本
-                    if let Some(prefix) = self.active_search_prefix.take() {
+                    if let Some((prefix, _)) = self.active_chip.take() {
+                        self.skip_prefix_consume = true;
                         self.input_state
                             .update(cx, |state, cx| state.set_value(&prefix, window, cx));
                         self.refresh_results(&prefix);
@@ -2818,16 +2832,36 @@ impl LauncherView {
     }
 }
 
-/// 若输入以「搜索模板前缀 + 空格」开头，返回（前缀, 剩余查询词）；用于把前缀吞进模式徽章。
-fn consume_search_template_prefix(
+/// 若输入以「内置模式前缀或搜索模板前缀 + 空格」开头，返回（前缀, 对应模式, 剩余查询词）；
+/// 用于把前缀吞进模式徽章。前缀优先级与 `detect_active_mode` 一致：剪贴板 → 文件/正文 → 搜索模板。
+/// 裸输入剪贴板前缀（`cb`/`clip`/`剪贴板`，与 detect_active_mode 的精确命中一致）也直接吞入。
+fn consume_prefix_chip(
     templates: &[SearchTemplate],
     raw: &str,
-) -> Option<(String, String)> {
+) -> Option<(String, ActiveQueryMode, String)> {
+    let trimmed = raw.trim();
+    if matches!(trimmed.to_lowercase().as_str(), "cb" | "clip" | "剪贴板") {
+        return Some((trimmed.to_string(), ActiveQueryMode::Clipboard, String::new()));
+    }
     let (first, rest) = raw.split_once(char::is_whitespace)?;
-    templates
-        .iter()
-        .find(|t| t.prefix.eq_ignore_ascii_case(first))
-        .map(|t| (t.prefix.clone(), rest.trim().to_string()))
+    let mode = match first.to_lowercase().as_str() {
+        "cb" | "clip" | "剪贴板" => ActiveQueryMode::Clipboard,
+        "f" | "file" | "文件" => ActiveQueryMode::File,
+        "g" | "grep" | "内容" => ActiveQueryMode::Content,
+        _ => {
+            return templates
+                .iter()
+                .find(|t| t.prefix.eq_ignore_ascii_case(first))
+                .map(|t| {
+                    (
+                        t.prefix.clone(),
+                        ActiveQueryMode::WebSearch(t.name.clone()),
+                        rest.trim().to_string(),
+                    )
+                });
+        }
+    };
+    Some((first.to_string(), mode, rest.trim().to_string()))
 }
 
 impl Focusable for LauncherView {
@@ -2845,9 +2879,13 @@ impl Render for LauncherView {
         let palette = UiPalette::for_mode(is_dark);
 
         let current_query = self.effective_query(cx);
-        let has_query = !current_query.trim().is_empty();
+        let has_query = self.has_active_query(cx);
         let is_input_focused = self.input_state.read(cx).focus_handle(cx).is_focused(window);
-        let active_mode = self.detect_active_mode(&current_query);
+        // 已吞前缀时直接使用记录的模式，保证徽章在输入查询词之前就立即显示
+        let active_mode = match &self.active_chip {
+            Some((_, mode)) => mode.clone(),
+            None => self.detect_active_mode(&current_query),
+        };
 
         // 搜索模式下仅在用户输入非空内容时展示下拉结果区；收起弹簧期间平滑淡出末帧快照
         let show_search_dropdown = self.view_mode == ViewMode::Search && has_query;
