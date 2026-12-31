@@ -26,6 +26,22 @@ impl CommandProvider for BuiltinCommandsProvider {
             ])
             .with_icon(IconSource::Builtin("settings".into())),
             SearchItem::new(
+                "cmd:rebuild_file_index",
+                "重建本地文件索引",
+                Action::Internal(InternalAction::RebuildFileIndex),
+            )
+            .with_subtitle("Link Start · 后台重新扫描文件索引并刷新磁盘快照")
+            .with_keywords(vec![
+                "reindex".into(),
+                "rebuild".into(),
+                "file index".into(),
+                "everything".into(),
+                "重建文件索引".into(),
+                "刷新文件索引".into(),
+                "文件索引".into(),
+            ])
+            .with_icon(IconSource::Builtin("settings".into())),
+            SearchItem::new(
                 "cmd:reload_config",
                 "热重载配置与外部插件",
                 Action::Internal(InternalAction::ReloadConfig),
@@ -36,6 +52,59 @@ impl CommandProvider for BuiltinCommandsProvider {
                 "plugins".into(),
                 "重载配置".into(),
                 "刷新插件".into(),
+            ])
+            .with_icon(IconSource::Builtin("settings".into())),
+            SearchItem::new(
+                "cmd:open_settings",
+                "打开偏好设置",
+                Action::Internal(InternalAction::OpenSettings),
+            )
+            .with_subtitle("Link Start · 图形化管理外观、快捷键、文件索引目录与剪贴板历史（⌘,）")
+            .with_keywords(vec![
+                "settings".into(),
+                "preferences".into(),
+                "options".into(),
+                "config".into(),
+                "设置".into(),
+                "偏好设置".into(),
+                "选项".into(),
+                "配置界面".into(),
+            ])
+            .with_icon(IconSource::Builtin("settings".into())),
+            SearchItem::new(
+                "cmd:configure_hotkey",
+                "设置全局呼出快捷键",
+                Action::Internal(InternalAction::ConfigureHotkey),
+            )
+            .with_subtitle("Link Start · 在界面中录制、切换或恢复默认唤起快捷键")
+            .with_keywords(vec![
+                "hotkey".into(),
+                "shortcut".into(),
+                "keybind".into(),
+                "快捷键".into(),
+                "热键".into(),
+                "呼出".into(),
+                "唤起".into(),
+            ])
+            .with_icon(IconSource::Builtin("settings".into())),
+            SearchItem::new(
+                "cmd:cycle_theme",
+                "切换界面外观主题",
+                Action::Internal(InternalAction::CycleTheme),
+            )
+            .with_subtitle("Link Start · 在跟随系统、浅色与深色毛玻璃主题间循环切换")
+            .with_keywords(vec![
+                "theme".into(),
+                "dark".into(),
+                "light".into(),
+                "system".into(),
+                "appearance".into(),
+                "主题".into(),
+                "浅色".into(),
+                "深色".into(),
+                "暗黑".into(),
+                "跟随系统".into(),
+                "外观".into(),
             ])
             .with_icon(IconSource::Builtin("settings".into())),
             SearchItem::new(

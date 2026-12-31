@@ -20,8 +20,16 @@ pub enum IconSource {
 pub enum InternalAction {
     /// 重新后台扫描本机应用与静态插件
     RescanApps,
+    /// 重建本地文件与目录内存索引
+    RebuildFileIndex,
     /// 热重载 config.json（自定义命令、搜索模板与外部插件）
     ReloadConfig,
+    /// 打开图形化偏好设置面板
+    OpenSettings,
+    /// 打开全局呼出快捷键设置界面
+    ConfigureHotkey,
+    /// 切换界面外观主题（跟随系统 / 浅色 / 深色）
+    CycleTheme,
     /// 在系统文件管理器中打开 Link Start 配置与插件目录
     OpenDataDir,
     /// 清空已保存的剪贴板历史记录
@@ -38,6 +46,8 @@ pub enum Action {
         args: Vec<String>,
     },
     OpenPath(PathBuf),
+    /// 在系统文件管理器（Finder / Explorer / 文件管理器）中定位高亮目标文件或目录
+    RevealInFileManager(PathBuf),
     OpenUrl(String),
     CopyToClipboard(String),
     RunCommand {
@@ -58,6 +68,12 @@ pub struct SearchItem {
     pub keywords: Vec<String>,
     pub icon: IconSource,
     pub action: Action,
+    /// 副动作（如文件条目的 `Cmd/Ctrl+Enter` 在文件管理器中定位）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_action: Option<Action>,
+    /// 可选右侧类型徽章（设置后 UI 直接使用，避免渲染期做磁盘 `stat` 判断）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
     /// 搜索时动态写入的相关性分值。
     #[serde(default)]
     pub score: i64,
@@ -72,6 +88,8 @@ impl SearchItem {
             keywords: Vec::new(),
             icon: IconSource::None,
             action,
+            secondary_action: None,
+            badge: None,
             score: 0,
         }
     }
@@ -88,6 +106,16 @@ impl SearchItem {
 
     pub fn with_icon(mut self, icon: IconSource) -> Self {
         self.icon = icon;
+        self
+    }
+
+    pub fn with_secondary_action(mut self, action: Action) -> Self {
+        self.secondary_action = Some(action);
+        self
+    }
+
+    pub fn with_badge(mut self, badge: impl Into<String>) -> Self {
+        self.badge = Some(badge.into());
         self
     }
 

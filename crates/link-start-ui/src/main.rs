@@ -1,10 +1,11 @@
 mod app;
+mod settings;
 
 use app::LauncherView;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
-use gpui_kit::{WindowBounds, WindowOptions, px, size};
-use link_start_sys::{HotkeyManager, Storage, SystemEvent};
+use gpui_kit::{WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size};
+use link_start_sys::{HotkeyManager, Storage, SystemEvent, ThemePreference};
 
 fn main() {
     gpui_kit::application()
@@ -12,26 +13,52 @@ fn main() {
         .run(move |cx| {
             // 必须在使用任何 gpui-component 组件前初始化
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
 
-            // 读取用户配置的自定义快捷键（若为空或解析失败则回退到平台默认：macOS Option+Space，Windows/Linux Ctrl+Space）
-            let custom_hotkey = Storage::default_location()
+            // 读取用户配置（快捷键与主题偏好）
+            let config = Storage::default_location()
                 .ok()
-                .and_then(|st| {
+                .map(|st| {
                     let _ = st.ensure_default_config();
-                    st.load_config().hotkey
+                    st.load_config()
                 })
-                .and_then(|spec| HotkeyManager::parse_hotkey(&spec));
+                .unwrap_or_default();
 
-            // 在主线程注册全局快捷键（macOS 要求在主事件循环线程初始化）
-            let hotkey_setup = HotkeyManager::new(custom_hotkey);
-            let (hotkey_guard, hotkey_rx) = match hotkey_setup {
-                Ok((manager, rx)) => (Some(manager), Some(rx)),
-                Err(err) => {
-                    tracing::warn!("全局快捷键注册失败，将继续以窗口模式启动: {err:#}");
-                    (None, None)
-                }
-            };
+            // 在创建窗口前先同步一次主题，避免首帧闪烁
+            match config.theme {
+                ThemePreference::System => Theme::sync_system_appearance(None, cx),
+                ThemePreference::Light => Theme::change(ThemeMode::Light, None, cx),
+                ThemePreference::Dark => Theme::change(ThemeMode::Dark, None, cx),
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Theme::global_mut(cx).tokens.background = gpui_kit::transparent_black().into();
+            }
+
+            let custom_hotkey = config
+                .hotkey
+                .as_deref()
+                .and_then(HotkeyManager::parse_hotkey);
+
+            // 在主线程初始化全局快捷键管理器（macOS/Windows 均要求在主事件循环线程初始化与修改）
+            let (hotkey_manager, hotkey_rx, hotkey_warning) =
+                match HotkeyManager::start(custom_hotkey) {
+                    Ok((manager, rx, warning)) => {
+                        if let Some(ref msg) = warning {
+                            tracing::warn!("{msg}");
+                        }
+                        (Some(manager), Some(rx), warning)
+                    }
+                    Err(err) => {
+                        tracing::warn!("全局快捷键初始化失败，将继续以窗口模式启动: {err:#}");
+                        (None, None, Some(format!("全局快捷键初始化失败: {err}")))
+                    }
+                };
+
+            // macOS 启用原生 NSVisualEffectView 毛玻璃模糊背景；Windows/Linux 保持不透明以保证兼容性
+            #[cfg(target_os = "macos")]
+            let window_background = WindowBackgroundAppearance::Blurred;
+            #[cfg(not(target_os = "macos"))]
+            let window_background = WindowBackgroundAppearance::Opaque;
 
             let window_options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(680.), px(440.)), cx)),
@@ -39,6 +66,7 @@ fn main() {
                 focus: true,
                 show: true,
                 is_movable: true,
+                window_background,
                 ..Default::default()
             };
 
@@ -46,15 +74,14 @@ fn main() {
                 // Windows 上 cx.activate() 是空实现，用窗口级 activate_window 抢前台焦点，
                 // 否则失焦自动隐藏逻辑会立刻把刚启动的窗口最小化。
                 window.activate_window();
-                let view = cx.new(|cx| LauncherView::new(window, cx));
+                let view =
+                    cx.new(|cx| LauncherView::new(window, cx, hotkey_manager, hotkey_warning));
 
                 // 通过 GPUI 异步执行器零轮询监听全局快捷键事件
                 if let Some(rx) = hotkey_rx {
                     let weak_view = view.downgrade();
                     let window_handle = window.window_handle();
                     cx.spawn(async move |cx| {
-                        // 保持 HotkeyManager 存活直到应用退出
-                        let _keep_alive = hotkey_guard;
                         while let Ok(event) = rx.recv().await {
                             if event == SystemEvent::ToggleWindow {
                                 let _ = window_handle.update(cx, |_, window, cx| {

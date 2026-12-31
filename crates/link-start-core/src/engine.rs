@@ -300,5 +300,19 @@ mod tests {
         assert!(web_res.first().is_some_and(
             |i| matches!(&i.action, Action::OpenUrl(u) if u.contains("q=rust+gpui"))
         ));
+
+        let url_res = engine.search("github.com/rust-lang/rust", None);
+        assert_eq!(url_res.first().map(|i| i.title.as_str()), Some("默认浏览器打开"));
+        assert_eq!(
+            url_res.first().map(|i| &i.action),
+            Some(&Action::OpenUrl("https://github.com/rust-lang/rust".to_string()))
+        );
+
+        let local_res = engine.search("localhost:3000", None);
+        assert_eq!(local_res.first().map(|i| i.title.as_str()), Some("默认浏览器打开"));
+        assert_eq!(
+            local_res.first().map(|i| &i.action),
+            Some(&Action::OpenUrl("http://localhost:3000".to_string()))
+        );
     }
 }

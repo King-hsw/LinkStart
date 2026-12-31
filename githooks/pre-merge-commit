@@ -1,0 +1,17 @@
+#!/bin/sh
+# 禁止在 main 分支产生 merge commit。
+# git merge --ff-only 快进合回不产生提交，因此不受影响。
+# 详见 Agent.md。
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=""
+
+if [ "$branch" = "main" ]; then
+    echo "" >&2
+    echo "[BLOCKED] 严禁在 main 分支产生 merge commit。" >&2
+    echo "[BLOCKED] 请在 worktree 内执行 git rebase main 并重新验证，" >&2
+    echo "[BLOCKED] 再回到主目录使用 git merge --ff-only ai/<task> 合回。" >&2
+    echo "[BLOCKED] 详见 Agent.md；严禁使用 --no-verify / -n 绕过。" >&2
+    exit 1
+fi
+
+exit 0

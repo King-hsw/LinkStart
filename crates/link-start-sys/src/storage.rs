@@ -4,12 +4,113 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// 界面外观主题偏好（保存在 `config.json` 的 `theme` 字段）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    /// 跟随操作系统浅色/深色模式自动切换（默认）
+    #[default]
+    System,
+    /// 固定浅色主题
+    Light,
+    /// 固定深色主题
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::System => "自动",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色模式",
+            Self::Dark => "深色模式",
+        }
+    }
+}
+
+/// 本地文件检索后端模式（预留后续 Windows Everything IPC / MFT 扩展点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileSearchBackendMode {
+    /// 自动选择当前平台最佳可用后端（当前默认使用跨平台内置紧凑内存索引）
+    #[default]
+    Auto,
+    /// 强制使用跨平台内置紧凑内存索引
+    Builtin,
+}
+
+/// L1 文件名索引与 L2 实时内容搜索配置（保存在 `config.json` 的 `file_search` 字段）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchConfig {
+    /// 是否启用本地文件索引与异步文件检索
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 检索引擎模式
+    #[serde(default)]
+    pub backend: FileSearchBackendMode,
+    /// 是否默认包含系统常用目录（Desktop / Documents / Downloads），默认开启
+    #[serde(default = "default_true")]
+    pub include_default_dirs: bool,
+    /// 额外纳入 L1 内存索引的自定义目录（会自动与桌面/文档/下载及旧版 `search_dirs` 合并）
+    #[serde(default)]
+    pub index_dirs: Vec<PathBuf>,
+    /// 额外排除的目录名（匹配任意层级目录名，如 `"Movies"`、`"Datasets"`）
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
+    /// 是否允许不输入 `f ` 前缀直接将文件名混入默认搜索结果（默认关闭，保持启动器列表整洁）
+    #[serde(default)]
+    pub mix_without_prefix: bool,
+    /// L1 索引最大条目安全上限，防止误配大盘或网络盘导致内存暴涨
+    #[serde(default = "default_max_indexed_entries")]
+    pub max_indexed_entries: usize,
+    /// L2 实时内容检索单文件体积上限（KB，默认 2048 KB = 2 MB）
+    #[serde(default = "default_content_max_file_size_kb")]
+    pub content_max_file_size_kb: usize,
+    /// 预留 L3 精选文档全文索引目录（PDF / Office / 笔记库）
+    #[serde(default)]
+    pub fulltext_dirs: Vec<PathBuf>,
+}
+
+impl Default for FileSearchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            backend: FileSearchBackendMode::Auto,
+            include_default_dirs: default_true(),
+            index_dirs: Vec::new(),
+            exclude_dirs: Vec::new(),
+            mix_without_prefix: false,
+            max_indexed_entries: default_max_indexed_entries(),
+            content_max_file_size_kb: default_content_max_file_size_kb(),
+            fulltext_dirs: Vec::new(),
+        }
+    }
+}
+
 /// Link Start 用户配置（保存在应用数据目录的 `config.json`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// 全局呼出快捷键（如 `"Alt+Space"`、`"Option+Space"`、`"Cmd+Shift+K"`），留空则使用系统默认
     #[serde(default)]
     pub hotkey: Option<String>,
+    /// 界面外观主题：`system`（跟随系统，默认）/ `light` / `dark`
+    #[serde(default)]
+    pub theme: ThemePreference,
     /// 列表最大展示条数
     #[serde(default = "default_max_results")]
     pub max_results: usize,
@@ -25,9 +126,30 @@ pub struct AppConfig {
     /// 用户自定义静态快捷命令 / 书签 / 脚本
     #[serde(default)]
     pub custom_commands: Vec<CustomCommand>,
-    /// `f <关键词>` 文件检索额外包含的自定义目录
+    /// `f <关键词>` 文件检索额外包含的自定义目录（向后兼容旧配置，自动合并进 `file_search.index_dirs`）
     #[serde(default)]
     pub search_dirs: Vec<PathBuf>,
+    /// 本地文件索引与内容搜索高级配置
+    #[serde(default)]
+    pub file_search: FileSearchConfig,
+}
+
+impl AppConfig {
+    /// 合并旧版 `search_dirs` 与新版 `file_search.index_dirs`，保证向后兼容。
+    pub fn effective_file_search_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::with_capacity(self.file_search.index_dirs.len() + self.search_dirs.len());
+        for p in self
+            .file_search
+            .index_dirs
+            .iter()
+            .chain(self.search_dirs.iter())
+        {
+            if !dirs.contains(p) {
+                dirs.push(p.clone());
+            }
+        }
+        dirs
+    }
 }
 
 fn default_max_results() -> usize {
@@ -42,16 +164,26 @@ fn default_max_clipboard_entries() -> usize {
     100
 }
 
+fn default_max_indexed_entries() -> usize {
+    500_000
+}
+
+fn default_content_max_file_size_kb() -> usize {
+    2_048
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             hotkey: None,
+            theme: ThemePreference::System,
             max_results: default_max_results(),
             clipboard_history_enabled: default_true(),
             max_clipboard_entries: default_max_clipboard_entries(),
             search_templates: Vec::new(),
             custom_commands: Vec::new(),
             search_dirs: Vec::new(),
+            file_search: FileSearchConfig::default(),
         }
     }
 }
@@ -86,6 +218,14 @@ impl Storage {
 
     pub fn plugins_dir(&self) -> PathBuf {
         self.data_dir.join("plugins")
+    }
+
+    pub fn icons_dir(&self) -> PathBuf {
+        self.data_dir.join("icons")
+    }
+
+    pub fn file_index_path(&self) -> PathBuf {
+        self.data_dir.join("file_index.bin")
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {

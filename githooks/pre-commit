@@ -1,0 +1,21 @@
+#!/bin/sh
+# 禁止在 main 分支直接提交（含 merge commit）。
+# 必须在 worktree 的 ai/<task> 分支开发，再以 git merge --ff-only 合回 main。
+# 详见 Agent.md。
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=""
+
+if [ "$branch" = "main" ]; then
+    echo "" >&2
+    echo "[BLOCKED] 严禁在 main 分支直接提交代码。" >&2
+    if git rev-parse --verify -q MERGE_HEAD >/dev/null 2>&1; then
+        echo "[BLOCKED] 禁止在 main 上产生 merge commit；请在 worktree 内 rebase main 并重新验证，" >&2
+        echo "[BLOCKED] 再回到主目录使用 git merge --ff-only ai/<task> 合回。" >&2
+    else
+        echo "[BLOCKED] 请先创建 worktree，在 ai/<task> 分支开发并提交，再快进合回 main。" >&2
+    fi
+    echo "[BLOCKED] 详见 Agent.md；严禁使用 --no-verify / -n 绕过。" >&2
+    exit 1
+fi
+
+exit 0

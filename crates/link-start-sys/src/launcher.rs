@@ -70,4 +70,68 @@ impl AppLauncher {
     pub fn open_directory(path: &Path) -> Result<()> {
         Self::open_path(path)
     }
+
+    /// 在系统文件管理器（Finder / Explorer / 桌面文件管理器）中定位并高亮目标文件或目录。
+    pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("在访达中定位失败: {}", path.display()))?;
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let escaped = path.to_string_lossy().replace('"', "");
+            Command::new("explorer")
+                .raw_arg(format!("/select,\"{escaped}\""))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("在资源管理器中定位失败: {}", path.display()))?;
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // 优先通过 FreeDesktop FileManager1 DBus 接口高亮选中文件，失败时平滑回退到打开父目录
+            let file_uri = format!("file://{}", path.to_string_lossy());
+            let dbus_ok = Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--dest=org.freedesktop.FileManager1",
+                    "--type=method_call",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &format!("array:string:{file_uri}"),
+                    "string:",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok();
+            if dbus_ok {
+                return Ok(());
+            }
+
+            let target = if path.is_dir() {
+                path
+            } else {
+                path.parent().unwrap_or(path)
+            };
+            Self::open_path(target)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = path;
+            anyhow::bail!("当前操作系统暂不支持定位文件")
+        }
+    }
 }

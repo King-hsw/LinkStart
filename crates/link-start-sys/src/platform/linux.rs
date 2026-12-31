@@ -97,7 +97,9 @@ fn parse_desktop_file(path: &Path) -> Option<SearchItem> {
         Some(icon_str) if Path::new(&icon_str).is_file() => {
             IconSource::FilePath(PathBuf::from(icon_str))
         }
-        Some(icon_name) if !icon_name.is_empty() => IconSource::Builtin(icon_name),
+        Some(icon_name) if !icon_name.is_empty() => resolve_linux_theme_icon(&icon_name)
+            .map(IconSource::FilePath)
+            .unwrap_or(IconSource::Builtin(icon_name)),
         _ => IconSource::None,
     };
 
@@ -164,4 +166,38 @@ pub fn launch_app(path: &Path, args: &[String]) -> Result<()> {
         .spawn()
         .with_context(|| format!("启动 Linux 应用失败: {}", path.display()))?;
     Ok(())
+}
+
+/// 按 FreeDesktop 常见图标主题目录解析 `.desktop` 中声明的图标名（优先 64/128/48px PNG 与 SVG）。
+fn resolve_linux_theme_icon(icon_name: &str) -> Option<PathBuf> {
+    let mut base_dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        base_dirs.push(home.join(".local/share/icons/hicolor"));
+        base_dirs.push(home.join(".icons/hicolor"));
+    }
+    base_dirs.push(PathBuf::from("/usr/share/icons/hicolor"));
+    base_dirs.push(PathBuf::from("/usr/local/share/icons/hicolor"));
+
+    let sizes = ["64x64", "128x128", "48x48", "256x256", "scalable"];
+    let exts = ["png", "svg"];
+
+    for base in &base_dirs {
+        for size in &sizes {
+            for ext in &exts {
+                let candidate = base.join(size).join("apps").join(format!("{icon_name}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    for ext in &exts {
+        let pixmap = PathBuf::from("/usr/share/pixmaps").join(format!("{icon_name}.{ext}"));
+        if pixmap.is_file() {
+            return Some(pixmap);
+        }
+    }
+
+    None
 }

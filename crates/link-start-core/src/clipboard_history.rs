@@ -1,5 +1,6 @@
 use crate::frecency::current_epoch_secs;
 use crate::model::{Action, IconSource, SearchItem};
+use crate::providers::detect_url;
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_MAX_ENTRIES: usize = 100;
@@ -65,6 +66,12 @@ impl ClipboardHistory {
         self.entries.clear();
     }
 
+    /// 动态调整剪贴板历史最大保留条数，若当前条数超出上限则立即截断。
+    pub fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries.max(1);
+        self.entries.truncate(self.max_entries);
+    }
+
     /// 写入新文本：忽略空字符串，若已存在相同内容则去重并置顶，返回是否发生变更。
     pub fn push(&mut self, text: String) -> bool {
         self.push_at(text, current_epoch_secs())
@@ -105,21 +112,33 @@ impl ClipboardHistory {
                 continue;
             }
 
+            let detected_url = detect_url(&entry.text);
             let char_count = entry.text.chars().count();
             let line_count = entry.text.lines().count().max(1);
-            let subtitle = format!("剪贴板历史 · {char_count} 字符 · {line_count} 行 · 回车复制");
+            let subtitle = if detected_url.is_some() {
+                "剪贴板网址 · 回车复制 · ⌘/Ctrl+回车 默认浏览器打开".to_string()
+            } else {
+                format!("剪贴板历史 · {char_count} 字符 · {line_count} 行 · 回车复制")
+            };
+            let icon = if detected_url.is_some() {
+                IconSource::Builtin("globe".to_string())
+            } else {
+                IconSource::Builtin("calculator".to_string())
+            };
             let score = 2_000_i64.saturating_sub(idx as i64 * 10);
 
-            results.push(
-                SearchItem::new(
-                    entry.id.clone(),
-                    entry.preview.clone(),
-                    Action::CopyToClipboard(entry.text.clone()),
-                )
-                .with_subtitle(subtitle)
-                .with_icon(IconSource::Builtin("calculator".to_string()))
-                .with_score(score),
-            );
+            let mut item = SearchItem::new(
+                entry.id.clone(),
+                entry.preview.clone(),
+                Action::CopyToClipboard(entry.text.clone()),
+            )
+            .with_subtitle(subtitle)
+            .with_icon(icon)
+            .with_score(score);
+            if let Some(url) = detected_url {
+                item = item.with_secondary_action(Action::OpenUrl(url.open_url));
+            }
+            results.push(item);
 
             if results.len() >= limit {
                 break;
@@ -172,5 +191,20 @@ mod tests {
         let hits = history.query_items("gpui", 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "second gpui note");
+    }
+
+    #[test]
+    fn attaches_open_url_secondary_action_for_clipboard_urls() {
+        let mut history = ClipboardHistory::new(5);
+        history.push_at("github.com/rust-lang/rust".into(), 10);
+        history.push_at("plain text".into(), 20);
+
+        let hits = history.query_items("", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].secondary_action, None);
+        assert_eq!(
+            hits[1].secondary_action,
+            Some(Action::OpenUrl("https://github.com/rust-lang/rust".to_string()))
+        );
     }
 }
