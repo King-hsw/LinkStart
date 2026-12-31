@@ -320,6 +320,9 @@ pub struct LauncherView {
     pub(crate) editing_template_prefix: Option<String>,
     /// 已被模式徽章吞掉的查询前缀及对应模式（搜索模板 / 文件 / 正文 / 剪贴板）；输入框此后只承载查询词。
     active_chip: Option<(String, ActiveQueryMode)>,
+    /// 程序内部同步调用 `input_state.set_value` 期间为 `true`，用于防止若底层在
+    /// `set_value` 内同步派发 `InputEvent::Change` 导致 `refresh_results` 重复执行两遍。
+    setting_input_value: bool,
     query_seq: u64,
     last_query_non_empty: bool,
     sync_results: Vec<SearchItem>,
@@ -455,29 +458,24 @@ impl LauncherView {
             // 若在此处和 handle_key_down 同时响应回车，会导致同一按键执行两次（第二次会误打开重置后的首项）。
             // 因此 Enter 与 Cmd/Ctrl+Enter 统一由 handle_key_down 唯一处理。
             if matches!(event, InputEvent::Change) {
+                if this.setting_input_value {
+                    return;
+                }
                 this.clear_toast();
                 let raw = state.read(cx).value().to_string();
                 if this.active_chip.is_some() {
                     // 前缀已吞入模式徽章：输入框只承载查询词，检索时拼回 `<prefix> <词>`
                     let query = this.compose_query(&raw);
-                    if query.trim().is_empty() {
-                        this.refresh_results("");
-                    } else {
-                        this.refresh_results(&query);
-                    }
+                    this.refresh_results(&query);
                 } else if !state.read(cx).is_composing() {
                     if let Some((prefix, mode, rest)) =
                         consume_prefix_chip(&this.config.search_templates, &raw)
                     {
                         // 命中模式前缀：吞掉 `<prefix> `，输入框只保留查询词（退格到空可还原前缀）
                         this.active_chip = Some((prefix, mode));
-                        state.update(cx, |input, cx| input.set_value(&rest, window, cx));
+                        this.set_search_input_value(&rest, window, cx);
                         let query = this.compose_query(&rest);
-                        if query.trim().is_empty() {
-                            this.refresh_results("");
-                        } else {
-                            this.refresh_results(&query);
-                        }
+                        this.refresh_results(&query);
                     } else {
                         this.refresh_results(&raw);
                     }
@@ -604,6 +602,7 @@ impl LauncherView {
             template_url_input,
             editing_template_prefix: None,
             active_chip: None,
+            setting_input_value: false,
             query_seq: 0,
             last_query_non_empty: false,
             sync_results: Vec::new(),
@@ -1084,12 +1083,26 @@ impl LauncherView {
         }
     }
 
+    /// 以编程方式更新顶部搜索框内容：`gpui-base` 的 `InputState::set_value` 内部会静默
+    /// `InputEvent::Change`，调用方仍需按需手动刷新；同时在调用期间置位 `setting_input_value`
+    /// 防止同步重入触发二次 `refresh_results`。
+    fn set_search_input_value(
+        &mut self,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.setting_input_value = true;
+        self.input_state
+            .update(cx, |state, cx| state.set_value(value, window, cx));
+        self.setting_input_value = false;
+    }
+
     /// 重置搜索输入、清零结果并重新聚焦输入框。
     pub fn reset_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_toast();
         self.active_chip = None;
-        self.input_state
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.set_search_input_value("", window, cx);
         self.refresh_results("");
         window.focus(&self.input_state.read(cx).focus_handle(cx), cx);
     }
@@ -1187,12 +1200,10 @@ impl LauncherView {
             self.active_chip = Some((prefix, mode));
             // 关键词为空（如 `cb `）时按空查询刷新，剪贴板模式会直接列出全部历史
             let refresh_query = self.compose_query(&rest);
-            self.input_state
-                .update(cx, |state, cx| state.set_value(&rest, window, cx));
+            self.set_search_input_value(&rest, window, cx);
             refresh_query
         } else {
-            self.input_state
-                .update(cx, |state, cx| state.set_value(query.clone(), window, cx));
+            self.set_search_input_value(&query, window, cx);
             query
         };
         self.refresh_results(&refresh_query);
@@ -1211,8 +1222,7 @@ impl LauncherView {
         self.clear_toast();
         self.closing_results.clear();
         self.active_chip = None;
-        self.input_state
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.set_search_input_value("", window, cx);
         self.refresh_results("");
         self.closing_results.clear();
         // 隐藏时直接复位至紧凑搜索栏高度，保证下次热键唤起首帧即紧凑无闪动
@@ -2009,9 +2019,9 @@ impl LauncherView {
                 {
                     // 查询词已删空：把吞进徽章的前缀还原成可编辑文本
                     if let Some((prefix, _)) = self.active_chip.take() {
-                        self.input_state
-                            .update(cx, |state, cx| state.set_value(&prefix, window, cx));
+                        self.set_search_input_value(&prefix, window, cx);
                         self.refresh_results(&prefix);
+                        cx.notify();
                     }
                     cx.stop_propagation();
                 }
@@ -3070,8 +3080,12 @@ fn consume_prefix_chip(
 }
 
 /// 从查询词中剥掉已被模式徽章吞掉的前缀（如 `cb `），返回模式内的关键词。
-/// 前缀比较忽略 ASCII 大小写；若查询不含该前缀（如传入的是未组合的原始关键词），原样返回。
+/// 前缀比较忽略 ASCII 大小写，且要求前缀后为空白字符或字符串结尾；
+/// 若查询不含该前缀（例如原始词 `"cbc"` 与前缀 `"cb"`），原样返回。
 fn strip_chip_prefix<'a>(trimmed: &'a str, prefix: &str) -> &'a str {
+    if prefix.is_empty() {
+        return trimmed;
+    }
     let prefix_chars = prefix.chars().count();
     let head: String = trimmed.chars().take(prefix_chars).collect();
     if !head.eq_ignore_ascii_case(prefix) {
@@ -3082,7 +3096,14 @@ fn strip_chip_prefix<'a>(trimmed: &'a str, prefix: &str) -> &'a str {
         .nth(prefix_chars)
         .map(|(idx, _)| idx)
         .unwrap_or(trimmed.len());
-    trimmed[byte_idx..].trim_start()
+    let rest = &trimmed[byte_idx..];
+    if rest.is_empty() {
+        ""
+    } else if rest.chars().next().is_some_and(char::is_whitespace) {
+        rest.trim_start()
+    } else {
+        trimmed
+    }
 }
 
 impl Focusable for LauncherView {
@@ -3798,6 +3819,57 @@ mod tests {
         assert_eq!(
             classify_input_drag(0.0, -6.5, false),
             InputDragDecision::StartWindowDrag
+        );
+    }
+
+    #[test]
+    fn strip_chip_prefix_requires_word_boundary() {
+        assert_eq!(strip_chip_prefix("cb hello", "cb"), "hello");
+        assert_eq!(strip_chip_prefix("CB   hello world", "cb"), "hello world");
+        assert_eq!(strip_chip_prefix("cb", "cb"), "");
+        assert_eq!(strip_chip_prefix("剪贴板 密码", "剪贴板"), "密码");
+        // 未带空格分隔的原始词不应被误剥前缀
+        assert_eq!(strip_chip_prefix("cbc", "cb"), "cbc");
+        assert_eq!(strip_chip_prefix("cb_note", "cb"), "cb_note");
+        assert_eq!(strip_chip_prefix("剪贴板测试", "剪贴板"), "剪贴板测试");
+        assert_eq!(strip_chip_prefix("hello", "cb"), "hello");
+        assert_eq!(strip_chip_prefix("", "cb"), "");
+        assert_eq!(strip_chip_prefix("cb hello", ""), "cb hello");
+    }
+
+    #[test]
+    fn consume_prefix_chip_requires_trailing_space() {
+        let templates = vec![SearchTemplate {
+            prefix: "bd".into(),
+            name: "百度".into(),
+            url_template: "https://www.baidu.com/s?wd={query}".into(),
+        }];
+
+        // 裸前缀不吞入
+        assert!(consume_prefix_chip(&templates, "cb").is_none());
+        assert!(consume_prefix_chip(&templates, "f").is_none());
+        assert!(consume_prefix_chip(&templates, "bd").is_none());
+
+        // 前缀 + 空格吞入徽章
+        assert_eq!(
+            consume_prefix_chip(&templates, "cb "),
+            Some(("cb".into(), ActiveQueryMode::Clipboard, "".into()))
+        );
+        assert_eq!(
+            consume_prefix_chip(&templates, "BD rust"),
+            Some((
+                "bd".into(),
+                ActiveQueryMode::WebSearch("百度".into()),
+                "rust".into()
+            ))
+        );
+        assert_eq!(
+            consume_prefix_chip(&templates, "f Cargo.toml"),
+            Some(("f".into(), ActiveQueryMode::File, "Cargo.toml".into()))
+        );
+        assert_eq!(
+            consume_prefix_chip(&templates, "g tokio"),
+            Some(("g".into(), ActiveQueryMode::Content, "tokio".into()))
         );
     }
 }
