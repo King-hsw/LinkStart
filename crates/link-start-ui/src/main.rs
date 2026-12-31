@@ -113,6 +113,19 @@ fn main() {
                     }
                 };
 
+            // 若要求 `--background` 静默启动但无任何生效的全局快捷键（管理器初始化失败或热键冲突），
+            // 本应用不占托盘/任务栏，继续隐藏会变成无法唤起也无法退出的“幽灵进程”；
+            // 此时强制回退为前台显示窗口，让用户看到报错提示并更换快捷键或退出。
+            let has_active_hotkey = hotkey_rx.is_some()
+                && hotkey_manager
+                    .as_ref()
+                    .and_then(HotkeyManager::current_hotkey)
+                    .is_some();
+            let effective_background = start_in_background && has_active_hotkey;
+            if start_in_background && !effective_background {
+                tracing::warn!("--background 启动但全局快捷键未生效，已回退为显示窗口以避免无法唤起");
+            }
+
             // macOS 启用原生 NSVisualEffectView 毛玻璃模糊背景；Windows 使用逐像素透明背景，
             // 让窗口四角由应用自绘的 12px 圆角卡片决定，避免系统白底 + 系统圆角形成双重外框；
             // Linux 保持不透明以保证兼容性
@@ -132,8 +145,8 @@ fn main() {
             let window_options = WindowOptions {
                 window_bounds: Some(initial_launcher_bounds(initial_height, cx)),
                 titlebar: None,
-                focus: !start_in_background,
-                show: !start_in_background,
+                focus: !effective_background,
+                show: !effective_background,
                 is_movable: true,
                 is_resizable: false,
                 window_background,
@@ -144,11 +157,17 @@ fn main() {
                 // Windows 上 cx.activate() 是空实现，用窗口级 activate_window 抢前台焦点，
                 // 否则失焦自动隐藏逻辑会立刻把刚启动的窗口最小化。
                 // 后台启动时不激活窗口，避免登录时抢焦点。
-                if !start_in_background {
+                if !effective_background {
                     window.activate_window();
                 }
                 let view = cx.new(|cx| {
-                    LauncherView::new(window, cx, hotkey_manager, hotkey_warning, start_in_background)
+                    LauncherView::new(
+                        window,
+                        cx,
+                        hotkey_manager,
+                        hotkey_warning,
+                        effective_background,
+                    )
                 });
 
                 // 通过 GPUI 异步执行器零轮询监听全局快捷键事件
@@ -173,7 +192,7 @@ fn main() {
             });
 
             open_task.detach_and_log_err(cx);
-            if !start_in_background {
+            if !effective_background {
                 cx.activate(true);
             }
         });

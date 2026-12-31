@@ -19,15 +19,39 @@ const WINDOWS_RUN_VALUE_NAME: &str = "LinkStart";
 #[cfg(target_os = "macos")]
 const MACOS_LAUNCH_AGENT_LABEL: &str = "com.linkstart.launcher";
 
+/// 剥离 Windows `std::fs::canonicalize` 产出的 `\\?\` 扩展路径前缀：
+/// - `\\?\UNC\server\share\...` -> `\\server\share\...`
+/// - `\\?\C:\...` -> `C:\...`
+/// 普通路径或非 UTF-8 路径原样返回，避免写入注册表 `Run` 项后系统无法正确识别路径或图标。
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
+    }
+    path.to_path_buf()
+}
+
 /// 当前可执行文件的规范化绝对路径（用于写入自启动项）。
 pub fn current_exe_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("无法定位当前可执行文件路径")?;
-    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+    let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+    #[cfg(target_os = "windows")]
+    let resolved = strip_windows_verbatim_prefix(&resolved);
+    Ok(resolved)
 }
 
 /// 生成 Windows `Run` 项的命令行：`"<exe>" --background`。
 pub fn windows_run_command(exe: &Path) -> String {
-    format!("\"{}\" {}", exe.display(), BACKGROUND_ARG)
+    let cleaned = strip_windows_verbatim_prefix(exe);
+    format!("\"{}\" {}", cleaned.display(), BACKGROUND_ARG)
 }
 
 /// 按配置同步系统自启动项：`enabled = true` 写入/更新为当前可执行文件，`false` 移除。
@@ -287,6 +311,38 @@ mod tests {
             windows_run_command(exe),
             r#""C:\Program Files\Link Start\link-start.exe" --background"#
         );
+    }
+
+    #[test]
+    fn strips_windows_verbatim_and_unc_prefixes() {
+        let verbatim_drive = Path::new(r"\\?\C:\Program Files\Link Start\link-start.exe");
+        assert_eq!(
+            strip_windows_verbatim_prefix(verbatim_drive),
+            PathBuf::from(r"C:\Program Files\Link Start\link-start.exe")
+        );
+        assert_eq!(
+            windows_run_command(verbatim_drive),
+            r#""C:\Program Files\Link Start\link-start.exe" --background"#
+        );
+
+        let verbatim_unc = Path::new(r"\\?\UNC\fileserver\apps\link-start.exe");
+        assert_eq!(
+            strip_windows_verbatim_prefix(verbatim_unc),
+            PathBuf::from(r"\\fileserver\apps\link-start.exe")
+        );
+        assert_eq!(
+            windows_run_command(verbatim_unc),
+            r#""\\fileserver\apps\link-start.exe" --background"#
+        );
+
+        let verbatim_unc_lower = Path::new(r"\\?\unc\fileserver\apps\link-start.exe");
+        assert_eq!(
+            strip_windows_verbatim_prefix(verbatim_unc_lower),
+            PathBuf::from(r"\\fileserver\apps\link-start.exe")
+        );
+
+        let unix_path = Path::new("/Applications/LinkStart.app/Contents/MacOS/link-start");
+        assert_eq!(strip_windows_verbatim_prefix(unix_path), unix_path);
     }
 
     #[cfg(target_os = "windows")]
