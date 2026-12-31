@@ -153,6 +153,39 @@ impl AppConfig {
         }
         dirs
     }
+
+    /// 新增或按前缀（大小写不敏感）更新快捷搜索模板，返回是否发生变更。
+    pub fn upsert_search_template(&mut self, template: SearchTemplate) -> bool {
+        if template.validate().is_err() {
+            return false;
+        }
+        let normalized = SearchTemplate {
+            prefix: template.prefix.trim().to_string(),
+            name: template.name.trim().to_string(),
+            url_template: template.url_template.trim().to_string(),
+        };
+        if let Some(existing) = self
+            .search_templates
+            .iter_mut()
+            .find(|t| t.prefix.eq_ignore_ascii_case(&normalized.prefix))
+        {
+            if *existing == normalized {
+                return false;
+            }
+            *existing = normalized;
+            return true;
+        }
+        self.search_templates.push(normalized);
+        true
+    }
+
+    /// 按前缀（大小写不敏感）移除快捷搜索模板，返回是否移除成功。
+    pub fn remove_search_template(&mut self, prefix: &str) -> bool {
+        let before = self.search_templates.len();
+        self.search_templates
+            .retain(|t| !t.prefix.eq_ignore_ascii_case(prefix.trim()));
+        self.search_templates.len() != before
+    }
 }
 
 fn default_max_results() -> usize {
@@ -300,5 +333,43 @@ impl Storage {
         fs::rename(&tmp, target)
             .with_context(|| format!("替换目标文件失败: {}", target.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template(prefix: &str, name: &str, url: &str) -> SearchTemplate {
+        SearchTemplate {
+            prefix: prefix.into(),
+            name: name.into(),
+            url_template: url.into(),
+        }
+    }
+
+    #[test]
+    fn upserts_and_removes_search_templates_case_insensitively() {
+        let mut config = AppConfig::default();
+        let baidu = template("bd", "百度", "https://www.baidu.com/s?wd={query}");
+        assert!(config.upsert_search_template(baidu.clone()));
+        assert_eq!(config.search_templates.len(), 1);
+        assert!(!config.upsert_search_template(baidu.clone()));
+
+        let updated = template("BD", "百度搜索", "https://www.baidu.com/s?wd={query}");
+        assert!(config.upsert_search_template(updated.clone()));
+        assert_eq!(config.search_templates.len(), 1);
+        assert_eq!(config.search_templates[0].name, "百度搜索");
+
+        assert!(!config.upsert_search_template(template(
+            "bad",
+            "无效",
+            "https://example.com/no-placeholder"
+        )));
+        assert_eq!(config.search_templates.len(), 1);
+
+        assert!(config.remove_search_template("bd"));
+        assert!(!config.remove_search_template("bd"));
+        assert!(config.search_templates.is_empty());
     }
 }

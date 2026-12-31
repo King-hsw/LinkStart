@@ -267,6 +267,7 @@ impl ActiveQueryMode {
 pub(crate) enum SettingsTab {
     #[default]
     General,
+    WebSearch,
     FileSearch,
     Data,
 }
@@ -275,8 +276,9 @@ impl SettingsTab {
     pub(crate) fn index(self) -> usize {
         match self {
             Self::General => 0,
-            Self::FileSearch => 1,
-            Self::Data => 2,
+            Self::WebSearch => 1,
+            Self::FileSearch => 2,
+            Self::Data => 3,
         }
     }
 }
@@ -304,6 +306,10 @@ pub struct LauncherView {
     pub(crate) clipboard_history: Arc<RwLock<ClipboardHistory>>,
     pub(crate) input_state: Entity<InputState>,
     pub(crate) exclude_dir_input: Entity<InputState>,
+    pub(crate) template_prefix_input: Entity<InputState>,
+    pub(crate) template_name_input: Entity<InputState>,
+    pub(crate) template_url_input: Entity<InputState>,
+    pub(crate) editing_template_prefix: Option<String>,
     query_seq: u64,
     last_query_non_empty: bool,
     sync_results: Vec<SearchItem>,
@@ -357,6 +363,14 @@ impl LauncherView {
         });
         let exclude_dir_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入要排除的目录名（如 Movies），回车添加")
+        });
+        let template_prefix_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("前缀，如 bd"));
+        let template_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("名称，如 百度"));
+        let template_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("URL 模板，如 https://www.baidu.com/s?wd={query}")
         });
 
         // 启动时默认聚焦顶部搜索框
@@ -440,6 +454,34 @@ impl LauncherView {
                 }
             });
 
+        let template_prefix_sub = cx.subscribe_in(
+            &template_prefix_input,
+            window,
+            |this, _state, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_search_template_from_inputs(window, cx);
+                }
+            },
+        );
+        let template_name_sub = cx.subscribe_in(
+            &template_name_input,
+            window,
+            |this, _state, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_search_template_from_inputs(window, cx);
+                }
+            },
+        );
+        let template_url_sub = cx.subscribe_in(
+            &template_url_input,
+            window,
+            |this, _state, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_search_template_from_inputs(window, cx);
+                }
+            },
+        );
+
         // 零轮询监听后台 L1/L2 文件检索事件与索引状态变更
         cx.spawn(async move |this, cx| {
             while let Ok(event) = file_rx.recv().await {
@@ -519,6 +561,10 @@ impl LauncherView {
             clipboard_history,
             input_state,
             exclude_dir_input,
+            template_prefix_input,
+            template_name_input,
+            template_url_input,
+            editing_template_prefix: None,
             query_seq: 0,
             last_query_non_empty: false,
             sync_results: Vec::new(),
@@ -553,7 +599,15 @@ impl LauncherView {
             top_anchored_window,
             icon_cache: RetainAllImageCache::new(cx),
             scroll_handle: UniformListScrollHandle::new(),
-            _subscriptions: vec![input_sub, exclude_sub, appearance_sub, activation_sub],
+            _subscriptions: vec![
+                input_sub,
+                exclude_sub,
+                template_prefix_sub,
+                template_name_sub,
+                template_url_sub,
+                appearance_sub,
+                activation_sub,
+            ],
         };
 
         if let Some(warning) = hotkey_warning {
@@ -1751,11 +1805,16 @@ impl LauncherView {
                             return;
                         }
                         "2" => {
-                            self.select_settings_tab(SettingsTab::FileSearch, cx);
+                            self.select_settings_tab(SettingsTab::WebSearch, cx);
                             cx.stop_propagation();
                             return;
                         }
                         "3" => {
+                            self.select_settings_tab(SettingsTab::FileSearch, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "4" => {
                             self.select_settings_tab(SettingsTab::Data, cx);
                             cx.stop_propagation();
                             return;
@@ -1764,13 +1823,21 @@ impl LauncherView {
                     }
                 }
                 if key == "escape" && !cmd && !ctrl && !shift {
-                    let exclude_val = self.exclude_dir_input.read(cx).value().to_string();
-                    if !exclude_val.is_empty() {
-                        self.exclude_dir_input
-                            .update(cx, |state, cx| state.set_value("", window, cx));
-                        cx.notify();
+                    let has_template_input = !self.template_prefix_input.read(cx).value().is_empty()
+                        || !self.template_name_input.read(cx).value().is_empty()
+                        || !self.template_url_input.read(cx).value().is_empty()
+                        || self.editing_template_prefix.is_some();
+                    if has_template_input {
+                        self.cancel_edit_search_template(window, cx);
                     } else {
-                        self.close_settings(window, cx);
+                        let exclude_val = self.exclude_dir_input.read(cx).value().to_string();
+                        if !exclude_val.is_empty() {
+                            self.exclude_dir_input
+                                .update(cx, |state, cx| state.set_value("", window, cx));
+                            cx.notify();
+                        } else {
+                            self.close_settings(window, cx);
+                        }
                     }
                     cx.stop_propagation();
                 }

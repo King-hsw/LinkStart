@@ -48,6 +48,37 @@ pub struct SearchTemplate {
     pub url_template: String,
 }
 
+impl SearchTemplate {
+    /// 校验模板字段，避免配置出无法触发或无法打开的无效搜索规则。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let prefix = self.prefix.trim();
+        if prefix.is_empty() {
+            return Err("搜索前缀不能为空");
+        }
+        if prefix.chars().count() > 16 {
+            return Err("搜索前缀不能超过 16 个字符");
+        }
+        if prefix.chars().any(char::is_whitespace) {
+            return Err("搜索前缀不能包含空格");
+        }
+        if prefix == "{query}" {
+            return Err("搜索前缀不能使用保留占位符");
+        }
+        if self.name.trim().is_empty() {
+            return Err("搜索名称不能为空");
+        }
+        let url = self.url_template.trim();
+        let lower = url.to_ascii_lowercase();
+        if !lower.starts_with("https://") && !lower.starts_with("http://") {
+            return Err("URL 模板需以 http:// 或 https:// 开头");
+        }
+        if !url.contains("{query}") {
+            return Err("URL 模板需包含 {query} 占位符");
+        }
+        Ok(())
+    }
+}
+
 /// 内置 URL 识别直达与自定义前缀搜索 Provider。
 ///
 /// - 识别显式 `http://` / `https://`、无协议域名（如 `github.com`、`www.baidu.com`、`docs.rs/gpui`）、
@@ -502,6 +533,46 @@ fn percent_encode_query(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_search_template_fields() {
+        let valid = SearchTemplate {
+            prefix: "bd".into(),
+            name: "百度".into(),
+            url_template: "https://www.baidu.com/s?wd={query}".into(),
+        };
+        assert_eq!(valid.validate(), Ok(()));
+
+        let cases = [
+            (
+                SearchTemplate { prefix: " ".into(), ..valid.clone() },
+                "搜索前缀不能为空",
+            ),
+            (
+                SearchTemplate { prefix: "b d".into(), ..valid.clone() },
+                "搜索前缀不能包含空格",
+            ),
+            (
+                SearchTemplate { prefix: "12345678901234567".into(), ..valid.clone() },
+                "搜索前缀不能超过 16 个字符",
+            ),
+            (
+                SearchTemplate { name: " ".into(), ..valid.clone() },
+                "搜索名称不能为空",
+            ),
+            (
+                SearchTemplate { url_template: "www.baidu.com/s?wd={query}".into(), ..valid.clone() },
+                "URL 模板需以 http:// 或 https:// 开头",
+            ),
+            (
+                SearchTemplate { url_template: "https://www.baidu.com".into(), ..valid.clone() },
+                "URL 模板需包含 {query} 占位符",
+            ),
+        ];
+        for (template, expected) in cases {
+            assert_eq!(template.validate(), Err(expected));
+        }
+    }
 
     #[test]
     fn resolves_custom_prefix_templates_and_direct_urls() {

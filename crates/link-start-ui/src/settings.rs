@@ -11,11 +11,30 @@ use gpui_kit::{
     PathPromptOptions, SharedString, SpringAnimation, SpringConfig, Window, WindowControlArea, div,
     ease_out_quint, px, rgba,
 };
+use link_start_core::SearchTemplate;
 use link_start_sys::{AppConfig, AppLauncher, Clipboard, FileIndexStatus, ThemePreference};
 use std::path::PathBuf;
 use std::time::Duration;
 
 const TOGGLE_SPRING: SpringConfig = SpringConfig::new(520.0, 34.0, 1.0);
+
+/// 常用快捷搜索预设：（前缀，名称，URL 模板）
+const PRESET_SEARCH_TEMPLATES: &[(&str, &str, &str)] = &[
+    ("bd", "百度", "https://www.baidu.com/s?wd={query}"),
+    ("gg", "Google", "https://www.google.com/search?q={query}"),
+    ("bing", "Bing", "https://www.bing.com/search?q={query}"),
+    ("gh", "GitHub", "https://github.com/search?q={query}"),
+    ("zh", "知乎", "https://www.zhihu.com/search?type=content&q={query}"),
+    ("bili", "哔哩哔哩", "https://search.bilibili.com/all?keyword={query}"),
+    ("mdn", "MDN", "https://developer.mozilla.org/zh-CN/search?q={query}"),
+    ("so", "Stack Overflow", "https://stackoverflow.com/search?q={query}"),
+    (
+        "wiki",
+        "维基百科",
+        "https://zh.wikipedia.org/wiki/Special:Search?search={query}",
+    ),
+    ("ddg", "DuckDuckGo", "https://duckduckgo.com/?q={query}"),
+];
 
 impl LauncherView {
     pub(crate) fn open_settings(
@@ -37,6 +56,8 @@ impl LauncherView {
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.view_mode = ViewMode::Search;
         self.confirm_reset_config = false;
+        self.clear_template_inputs(window, cx);
+        self.editing_template_prefix = None;
         window.focus(&self.input_state.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -273,6 +294,171 @@ impl LauncherView {
         }
     }
 
+    fn clear_template_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.template_prefix_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.template_name_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.template_url_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
+    /// 搜索模板变更后立即重建 Provider 索引并刷新当前输入结果，无需手动 reload。
+    fn apply_search_templates_changed(&mut self, cx: &mut Context<Self>) {
+        self.re_register_all_providers();
+        let query = self.input_state.read(cx).value().to_string();
+        if !query.trim().is_empty() {
+            self.refresh_results(&query);
+        }
+        cx.notify();
+    }
+
+    fn commit_search_template(&mut self, template: SearchTemplate, cx: &mut Context<Self>) {
+        let editing = self.editing_template_prefix.take();
+        let prefix_changed = editing
+            .as_deref()
+            .is_some_and(|old| !old.eq_ignore_ascii_case(&template.prefix));
+        let changed = self.config.upsert_search_template(template.clone());
+        if prefix_changed {
+            if let Some(old) = editing.as_deref() {
+                self.config.remove_search_template(old);
+            }
+        }
+        if !changed && !prefix_changed {
+            self.set_toast(format!("搜索模板 `{}` 已是最新配置", template.prefix), cx);
+            cx.notify();
+            return;
+        }
+        self.save_config_with_toast(
+            format!("已保存快捷搜索：`{}` → {}", template.prefix, template.name),
+            cx,
+        );
+        self.apply_search_templates_changed(cx);
+    }
+
+    pub(crate) fn add_preset_search_template(
+        &mut self,
+        prefix: &str,
+        name: &str,
+        url_template: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .config
+            .search_templates
+            .iter()
+            .any(|t| t.prefix.eq_ignore_ascii_case(prefix))
+        {
+            self.set_toast(format!("预设 `{prefix}` 已存在，可在下方编辑或删除"), cx);
+            cx.notify();
+            return;
+        }
+        let template = SearchTemplate {
+            prefix: prefix.into(),
+            name: name.into(),
+            url_template: url_template.into(),
+        };
+        if !self.config.upsert_search_template(template) {
+            return;
+        }
+        self.save_config_with_toast(format!("已添加快捷搜索：`{prefix}` → {name}"), cx);
+        self.apply_search_templates_changed(cx);
+    }
+
+    pub(crate) fn save_search_template_from_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prefix = self
+            .template_prefix_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let name = self.template_name_input.read(cx).value().trim().to_string();
+        let url_template = self
+            .template_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if prefix.is_empty() && name.is_empty() && url_template.is_empty() {
+            return;
+        }
+        let template = SearchTemplate {
+            prefix,
+            name,
+            url_template,
+        };
+        if let Err(err) = template.validate() {
+            self.set_toast(format!("无法保存搜索模板：{err}"), cx);
+            cx.notify();
+            return;
+        }
+        self.clear_template_inputs(window, cx);
+        self.commit_search_template(template, cx);
+    }
+
+    pub(crate) fn start_edit_search_template(
+        &mut self,
+        prefix: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(template) = self
+            .config
+            .search_templates
+            .iter()
+            .find(|t| t.prefix == prefix)
+            .cloned()
+        else {
+            return;
+        };
+        self.template_prefix_input
+            .update(cx, |state, cx| state.set_value(template.prefix.clone(), window, cx));
+        self.template_name_input
+            .update(cx, |state, cx| state.set_value(template.name.clone(), window, cx));
+        self.template_url_input
+            .update(cx, |state, cx| state.set_value(template.url_template.clone(), window, cx));
+        self.editing_template_prefix = Some(template.prefix.clone());
+        self.set_toast(
+            format!("正在编辑 `{}`，修改后点「保存修改」或按回车", template.prefix),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_edit_search_template(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_template_inputs(window, cx);
+        self.editing_template_prefix = None;
+        cx.notify();
+    }
+
+    pub(crate) fn remove_search_template(
+        &mut self,
+        prefix: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.remove_search_template(&prefix) {
+            return;
+        }
+        if self
+            .editing_template_prefix
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
+        {
+            self.cancel_edit_search_template(window, cx);
+        }
+        self.save_config_with_toast(format!("已移除快捷搜索：`{prefix}`"), cx);
+        self.apply_search_templates_changed(cx);
+    }
+
     fn trigger_rebuild_file_index_from_settings(&mut self, cx: &mut Context<Self>) {
         if self.config.file_search.enabled {
             self.file_index_status = FileIndexStatus::Indexing;
@@ -331,6 +517,7 @@ impl LauncherView {
         }
 
         self.confirm_reset_config = false;
+        self.cancel_edit_search_template(window, cx);
         self.config = AppConfig::default();
         if let Err(err) = link_start_sys::autostart::set_enabled(false) {
             tracing::warn!("恢复默认设置时移除开机自启动项失败: {err:#}");
@@ -361,6 +548,7 @@ impl LauncherView {
     ) -> AnyElement {
         let tabs = [
             (SettingsTab::General, "常规"),
+            (SettingsTab::WebSearch, "网页搜索"),
             (SettingsTab::FileSearch, "文件搜索"),
             (SettingsTab::Data, "数据与插件"),
         ];
@@ -485,6 +673,7 @@ impl LauncherView {
     ) -> AnyElement {
         let content: AnyElement = match active_tab {
             SettingsTab::General => self.render_general_tab(palette, cx),
+            SettingsTab::WebSearch => self.render_web_search_tab(palette, cx),
             SettingsTab::FileSearch => self.render_file_search_tab(palette, cx),
             SettingsTab::Data => self.render_data_tab(palette, cx),
         };
@@ -668,6 +857,342 @@ impl LauncherView {
                                     })),
                             ),
                     )),
+            )
+            .into_any_element()
+    }
+
+    fn render_web_search_tab(&self, palette: UiPalette, cx: &mut Context<Self>) -> AnyElement {
+        let preset_chips: Vec<AnyElement> = PRESET_SEARCH_TEMPLATES
+            .iter()
+            .enumerate()
+            .map(|(idx, &(prefix, name, url_template))| {
+                let installed = self
+                    .config
+                    .search_templates
+                    .iter()
+                    .any(|t| t.prefix.eq_ignore_ascii_case(prefix));
+                div()
+                    .id(("preset-search-template", idx))
+                    .px_2()
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(if installed {
+                        palette.card_active_bg
+                    } else {
+                        palette.pill_bg
+                    })
+                    .border_1()
+                    .border_color(if installed {
+                        palette.accent
+                    } else {
+                        palette.pill_border
+                    })
+                    .text_xs()
+                    .text_color(if installed {
+                        palette.text_muted
+                    } else {
+                        palette.text_primary
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.pill_hover_bg).border_color(palette.accent))
+                    .active(move |s| s.bg(palette.pill_active_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_preset_search_template(prefix, name, url_template, cx);
+                    }))
+                    .child(format!("{prefix} · {name}"))
+                    .into_any_element()
+            })
+            .collect();
+
+        let template_rows: Vec<AnyElement> = self
+            .config
+            .search_templates
+            .iter()
+            .enumerate()
+            .map(|(idx, tpl)| {
+                let edit_prefix = tpl.prefix.clone();
+                let remove_prefix = tpl.prefix.clone();
+                let badge_prefix = tpl.prefix.clone();
+                let is_editing =
+                    self.editing_template_prefix.as_deref() == Some(tpl.prefix.as_str());
+                div()
+                    .w_full()
+                    .px_2()
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(if is_editing {
+                        palette.card_active_bg
+                    } else {
+                        palette.pill_bg
+                    })
+                    .border_1()
+                    .border_color(if is_editing {
+                        palette.accent
+                    } else {
+                        palette.pill_border
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(palette.accent_soft)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.accent)
+                                    .child(badge_prefix),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(tpl.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_secondary)
+                                            .truncate()
+                                            .child(tpl.url_template.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id(("edit-search-template", idx))
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(palette.pill_hover_bg)
+                                            .text_color(palette.text_primary)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_edit_search_template(
+                                            edit_prefix.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("编辑"),
+                            )
+                            .child(
+                                div()
+                                    .id(("remove-search-template", idx))
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(palette.error_bg).text_color(palette.error_text)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.remove_search_template(remove_prefix.clone(), window, cx);
+                                    }))
+                                    .child("删除"),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let is_editing = self.editing_template_prefix.is_some();
+        let submit_label = if is_editing {
+            "保存修改"
+        } else {
+            "添加模板"
+        };
+        let count = self.config.search_templates.len();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                Self::section_card(palette).child(Self::setting_row(
+                    "快捷网页搜索",
+                    format!("输入「前缀 + 空格 + 关键词」直达对应站点搜索（当前 {count} 条）"),
+                    palette,
+                    div()
+                        .px_2()
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(palette.accent_soft)
+                        .text_xs()
+                        .text_color(palette.accent)
+                        .child("例：bd rust"),
+                )),
+            )
+            .child(
+                Self::section_card(palette)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .child("常用预设"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .child("点击即可一键添加，已添加的预设会高亮显示"),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap_1().children(preset_chips)),
+            )
+            .child(
+                Self::section_card(palette)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .child("自定义搜索模板"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .child("支持任意带 {query} 占位符的搜索 URL，前缀不区分大小写，保存后立即生效"),
+                            ),
+                    )
+                    .when(!template_rows.is_empty(), |el| {
+                        el.child(div().flex().flex_col().gap_1().children(template_rows))
+                    })
+                    .child(Self::row_divider(palette))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(104.))
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(palette.pill_bg)
+                                            .border_1()
+                                            .border_color(palette.pill_border)
+                                            .child(
+                                                Input::new(&self.template_prefix_input)
+                                                    .appearance(false),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(palette.pill_bg)
+                                            .border_1()
+                                            .border_color(palette.pill_border)
+                                            .child(
+                                                Input::new(&self.template_name_input)
+                                                    .appearance(false),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(palette.pill_bg)
+                                            .border_1()
+                                            .border_color(palette.pill_border)
+                                            .child(
+                                                Input::new(&self.template_url_input)
+                                                    .appearance(false),
+                                            ),
+                                    )
+                                    .child(
+                                        Self::action_button(
+                                            "settings-save-search-template",
+                                            submit_label,
+                                            true,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_search_template_from_inputs(window, cx);
+                                        })),
+                                    )
+                                    .when(is_editing, |el| {
+                                        el.child(
+                                            Self::action_button(
+                                                "settings-cancel-search-template",
+                                                "取消",
+                                                false,
+                                                palette,
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.cancel_edit_search_template(window, cx);
+                                            })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("URL 模板需包含 {query}，关键词会自动做 URL 编码；输入框内按回车即可保存"),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -1011,7 +1536,7 @@ impl LauncherView {
                                 div()
                                     .text_xs()
                                     .text_color(palette.text_secondary)
-                                    .child("本界面所有改动会自动写入该文件；自定义网页搜索模板与自定义命令也可在其中高级编辑"),
+                                    .child("本界面所有改动会自动写入该文件；自定义命令也可在其中高级编辑"),
                             )
                             .child(
                                 div()
