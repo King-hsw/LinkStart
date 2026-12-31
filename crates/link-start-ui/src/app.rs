@@ -1652,7 +1652,12 @@ impl LauncherView {
         }
         self.apply_current_theme(window, cx);
 
-        let mut hotkey_err: Option<String> = None;
+        let mut warnings: Vec<String> = Vec::new();
+        if let Err(err) = link_start_sys::autostart::set_enabled(self.config.launch_at_login) {
+            tracing::warn!("重载配置时同步开机自启动项失败: {err:#}");
+            warnings.push(format!("开机自启动未生效: {err}"));
+        }
+
         if let Some(ref mut hm) = self.hotkey_manager {
             let target = self
                 .config
@@ -1661,7 +1666,7 @@ impl LauncherView {
                 .and_then(HotkeyManager::parse_hotkey)
                 .unwrap_or_else(HotkeyManager::default_hotkey);
             if let Err(err) = hm.set_hotkey(target) {
-                hotkey_err = Some(err.to_string());
+                warnings.push(format!("快捷键未生效: {err}"));
             }
         }
         if let Ok(mut guard) = self.clipboard_history.write() {
@@ -1673,9 +1678,10 @@ impl LauncherView {
         self.sync_active_chip_with_templates(None);
         self.re_register_all_providers();
         self.file_search.reload_config(&self.config);
-        let msg = match hotkey_err {
-            Some(err) => format!("配置已重载，但快捷键未生效: {err}"),
-            None => "已热重载配置、主题、快捷键、文件索引与外部插件".to_string(),
+        let msg = if warnings.is_empty() {
+            "已热重载配置、主题、快捷键、自启动、文件索引与外部插件".to_string()
+        } else {
+            format!("配置已重载，但{}", warnings.join("；"))
         };
         self.set_toast(msg, cx);
         self.refresh_if_active(cx);
@@ -2046,7 +2052,7 @@ impl LauncherView {
                 cx.stop_propagation();
                 return;
             }
-            ViewMode::Settings(_) => {
+            ViewMode::Settings(active_tab) => {
                 if (cmd || ctrl) && !shift && key == "," {
                     self.close_settings(window, cx);
                     cx.stop_propagation();
@@ -2078,19 +2084,31 @@ impl LauncherView {
                     }
                 }
                 if key == "escape" && !cmd && !ctrl && !shift {
-                    let has_template_input = !self.template_prefix_input.read(cx).value().is_empty()
-                        || !self.template_name_input.read(cx).value().is_empty()
-                        || !self.template_url_input.read(cx).value().is_empty()
-                        || self.editing_template_prefix.is_some();
-                    if has_template_input {
-                        self.cancel_edit_search_template(window, cx);
-                    } else {
-                        let exclude_val = self.exclude_dir_input.read(cx).value().to_string();
-                        if !exclude_val.is_empty() {
-                            self.exclude_dir_input
-                                .update(cx, |state, cx| state.set_value("", window, cx));
-                            cx.notify();
-                        } else {
+                    // 仅检查当前激活分组下的输入框，避免在其他 Tab 按 Esc 时静默清空隐藏页表单
+                    match active_tab {
+                        SettingsTab::WebSearch => {
+                            let has_template_input =
+                                !self.template_prefix_input.read(cx).value().is_empty()
+                                    || !self.template_name_input.read(cx).value().is_empty()
+                                    || !self.template_url_input.read(cx).value().is_empty()
+                                    || self.editing_template_prefix.is_some();
+                            if has_template_input {
+                                self.cancel_edit_search_template(window, cx);
+                            } else {
+                                self.close_settings(window, cx);
+                            }
+                        }
+                        SettingsTab::FileSearch => {
+                            let exclude_val = self.exclude_dir_input.read(cx).value().to_string();
+                            if !exclude_val.is_empty() {
+                                self.exclude_dir_input
+                                    .update(cx, |state, cx| state.set_value("", window, cx));
+                                cx.notify();
+                            } else {
+                                self.close_settings(window, cx);
+                            }
+                        }
+                        SettingsTab::General | SettingsTab::Data => {
                             self.close_settings(window, cx);
                         }
                     }
