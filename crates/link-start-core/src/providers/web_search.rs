@@ -64,6 +64,10 @@ impl SearchTemplate {
         if prefix == "{query}" {
             return Err("搜索前缀不能使用保留占位符");
         }
+        let lower_prefix = prefix.to_lowercase();
+        if RESERVED_COMMAND_PREFIXES.contains(&lower_prefix.as_str()) {
+            return Err("搜索前缀与内置命令保留前缀冲突，请换用其他前缀");
+        }
         if self.name.trim().is_empty() {
             return Err("搜索名称不能为空");
         }
@@ -567,6 +571,30 @@ mod tests {
             (
                 SearchTemplate { url_template: "https://www.baidu.com".into(), ..valid.clone() },
                 "URL 模板需包含 {query} 占位符",
+            ),
+            (
+                SearchTemplate { prefix: "cb".into(), ..valid.clone() },
+                "搜索前缀与内置命令保留前缀冲突，请换用其他前缀",
+            ),
+            (
+                SearchTemplate { prefix: "CB".into(), ..valid.clone() },
+                "搜索前缀与内置命令保留前缀冲突，请换用其他前缀",
+            ),
+            (
+                SearchTemplate { prefix: "剪贴板".into(), ..valid.clone() },
+                "搜索前缀与内置命令保留前缀冲突，请换用其他前缀",
+            ),
+            (
+                SearchTemplate { prefix: "f".into(), ..valid.clone() },
+                "搜索前缀与内置命令保留前缀冲突，请换用其他前缀",
+            ),
+            (
+                SearchTemplate { prefix: "grep".into(), ..valid.clone() },
+                "搜索前缀与内置命令保留前缀冲突，请换用其他前缀",
+            ),
+            (
+                SearchTemplate { prefix: "url".into(), ..valid.clone() },
+                "搜索前缀与内置命令保留前缀冲突，请换用其他前缀",
             ),
         ];
         for (template, expected) in cases {

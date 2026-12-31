@@ -302,8 +302,13 @@ impl LauncherView {
             .update(cx, |state, cx| state.set_value("", window, cx));
     }
 
-    /// 搜索模板变更后立即重建 Provider 索引并刷新当前输入结果，无需手动 reload。
-    fn apply_search_templates_changed(&mut self, cx: &mut Context<Self>) {
+    /// 搜索模板变更后立即同步激活徽章、重建 Provider 索引并刷新当前输入结果，无需手动 reload。
+    fn apply_search_templates_changed(
+        &mut self,
+        renamed_prefix: Option<(&str, &str)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_active_chip_with_templates(renamed_prefix);
         self.re_register_all_providers();
         self.refresh_if_active(cx);
         cx.notify();
@@ -314,12 +319,33 @@ impl LauncherView {
         let prefix_changed = editing
             .as_deref()
             .is_some_and(|old| !old.eq_ignore_ascii_case(&template.prefix));
-        let changed = self.config.upsert_search_template(template.clone());
-        if prefix_changed {
+
+        let changed = if prefix_changed {
+            // 原位更新避免重命名前缀时条目跳到列表末尾
+            let normalized = SearchTemplate {
+                prefix: template.prefix.trim().to_string(),
+                name: template.name.trim().to_string(),
+                url_template: template.url_template.trim().to_string(),
+            };
             if let Some(old) = editing.as_deref() {
-                self.config.remove_search_template(old);
+                if let Some(slot) = self
+                    .config
+                    .search_templates
+                    .iter_mut()
+                    .find(|t| t.prefix.eq_ignore_ascii_case(old))
+                {
+                    *slot = normalized;
+                    true
+                } else {
+                    self.config.upsert_search_template(normalized)
+                }
+            } else {
+                self.config.upsert_search_template(normalized)
             }
-        }
+        } else {
+            self.config.upsert_search_template(template.clone())
+        };
+
         if !changed && !prefix_changed {
             self.set_toast(format!("搜索模板 `{}` 已是最新配置", template.prefix), cx);
             cx.notify();
@@ -329,7 +355,12 @@ impl LauncherView {
             format!("已保存快捷搜索：`{}` → {}", template.prefix, template.name),
             cx,
         );
-        self.apply_search_templates_changed(cx);
+        let renamed = if prefix_changed {
+            editing.as_deref().map(|old| (old, template.prefix.as_str()))
+        } else {
+            None
+        };
+        self.apply_search_templates_changed(renamed, cx);
     }
 
     pub(crate) fn add_preset_search_template(
@@ -358,7 +389,7 @@ impl LauncherView {
             return;
         }
         self.save_config_with_toast(format!("已添加快捷搜索：`{prefix}` → {name}"), cx);
-        self.apply_search_templates_changed(cx);
+        self.apply_search_templates_changed(None, cx);
     }
 
     pub(crate) fn save_search_template_from_inputs(
@@ -392,6 +423,29 @@ impl LauncherView {
             cx.notify();
             return;
         }
+
+        // 新增模板或编辑时改了前缀，均禁止静默覆盖另一个已存在的同名模板
+        let prefix_exists = self
+            .config
+            .search_templates
+            .iter()
+            .any(|t| t.prefix.eq_ignore_ascii_case(&template.prefix));
+        let conflicts_with_other = match self.editing_template_prefix.as_deref() {
+            Some(old) => !old.eq_ignore_ascii_case(&template.prefix) && prefix_exists,
+            None => prefix_exists,
+        };
+        if conflicts_with_other {
+            self.set_toast(
+                format!(
+                    "前缀 `{}` 已被其他模板占用，请换用其他前缀或先编辑/删除原模板",
+                    template.prefix
+                ),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
         self.clear_template_inputs(window, cx);
         self.commit_search_template(template, cx);
     }
@@ -452,7 +506,7 @@ impl LauncherView {
             self.cancel_edit_search_template(window, cx);
         }
         self.save_config_with_toast(format!("已移除快捷搜索：`{prefix}`"), cx);
-        self.apply_search_templates_changed(cx);
+        self.apply_search_templates_changed(None, cx);
     }
 
     fn trigger_rebuild_file_index_from_settings(&mut self, cx: &mut Context<Self>) {
@@ -526,6 +580,7 @@ impl LauncherView {
             guard.set_max_entries(self.config.max_clipboard_entries);
         }
         self.ensure_clipboard_watcher_started(cx);
+        self.sync_active_chip_with_templates(None);
         self.re_register_all_providers();
         self.file_search.reload_config(&self.config);
         self.refresh_if_active(cx);

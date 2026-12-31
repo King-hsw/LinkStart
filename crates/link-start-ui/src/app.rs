@@ -1120,9 +1120,43 @@ impl LauncherView {
         }
     }
 
+    /// 搜索模板变更（编辑/重命名/删除/重置/重载）后同步已激活的 `WebSearch` 模式徽章：
+    /// - 前缀被重命名时自动跟随更新为新前缀与新名称；
+    /// - 模板仍存在时同步刷新名称；
+    /// - 模板已被删除时清空残留徽章，避免返回搜索页继续拼接失效前缀。
+    pub(crate) fn sync_active_chip_with_templates(
+        &mut self,
+        renamed_prefix: Option<(&str, &str)>,
+    ) {
+        let Some((chip_prefix, ActiveQueryMode::WebSearch(_))) = self.active_chip.clone() else {
+            return;
+        };
+        let lookup_prefix = match renamed_prefix {
+            Some((old, new)) if chip_prefix.eq_ignore_ascii_case(old) => new,
+            _ => chip_prefix.as_str(),
+        };
+        if let Some(tpl) = self
+            .config
+            .search_templates
+            .iter()
+            .find(|t| t.prefix.eq_ignore_ascii_case(lookup_prefix))
+        {
+            self.active_chip = Some((
+                tpl.prefix.clone(),
+                ActiveQueryMode::WebSearch(tpl.name.clone()),
+            ));
+        } else {
+            self.active_chip = None;
+        }
+    }
+
     /// 若当前存在激活的搜索词或模式徽章（含 `cb ` 空关键词浏览），立即刷新结果列表并返回 `true`。
+    /// 若已无激活查询但结果列表仍残留旧条目（例如对应模板徽章刚被删除），顺带清零结果。
     pub(crate) fn refresh_if_active(&mut self, cx: &Context<Self>) -> bool {
         if !self.has_active_query(cx) {
+            if !self.results.is_empty() {
+                self.refresh_results("");
+            }
             return false;
         }
         let query = self.effective_query(cx);
@@ -1636,6 +1670,7 @@ impl LauncherView {
         if self.config.clipboard_history_enabled {
             self.ensure_clipboard_watcher_started(cx);
         }
+        self.sync_active_chip_with_templates(None);
         self.re_register_all_providers();
         self.file_search.reload_config(&self.config);
         let msg = match hotkey_err {
