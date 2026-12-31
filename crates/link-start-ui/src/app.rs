@@ -1356,32 +1356,40 @@ impl LauncherView {
         Ok(())
     }
 
+    /// 剪贴板徽章模式的结果刷新：按关键词过滤剪贴板历史并独占结果列表。
+    fn show_clipboard_results(&mut self, keyword: &str) {
+        let items = self
+            .clipboard_history
+            .read()
+            .map(|guard| guard.query_items(keyword, 30))
+            .unwrap_or_default();
+        if self.results.is_empty() && !items.is_empty() {
+            self.dropdown_open_epoch = self.dropdown_open_epoch.wrapping_add(1);
+        }
+        self.last_query_non_empty = true;
+        self.closing_results.clear();
+        self.async_file_results.clear();
+        self.is_file_searching = false;
+        self.last_file_search_ms = None;
+        self.file_search.cancel_pending();
+        self.sync_results = items;
+        self.merge_results();
+    }
+
     pub(crate) fn refresh_results(&mut self, query: &str) {
         self.query_seq = self.query_seq.wrapping_add(1);
         let trimmed = query.trim();
 
+        // 剪贴板徽章模式（`cb ` 已吞入徽章）：结果列表由剪贴板历史独占，
+        // 空关键词列出全部、非空按关键词过滤，不再混入静态模糊匹配或文件搜索结果
+        if let Some((prefix, ActiveQueryMode::Clipboard)) = &self.active_chip {
+            let keyword = strip_chip_prefix(trimmed, prefix).to_string();
+            self.show_clipboard_results(&keyword);
+            return;
+        }
+
         // 输入为空时不展示下拉列表，保留退场快照以配合弹簧窗口高度平滑折回收起
         if trimmed.is_empty() {
-            // 剪贴板徽章已激活（输入过 `cb ` 前缀+空格）但查询词为空：直接列出全部剪贴板历史
-            if matches!(self.active_chip, Some((_, ActiveQueryMode::Clipboard))) {
-                let items = self
-                    .clipboard_history
-                    .read()
-                    .map(|guard| guard.query_items("", 30))
-                    .unwrap_or_default();
-                if self.results.is_empty() && !items.is_empty() {
-                    self.dropdown_open_epoch = self.dropdown_open_epoch.wrapping_add(1);
-                }
-                self.last_query_non_empty = true;
-                self.closing_results.clear();
-                self.async_file_results.clear();
-                self.is_file_searching = false;
-                self.last_file_search_ms = None;
-                self.file_search.cancel_pending();
-                self.sync_results = items;
-                self.merge_results();
-                return;
-            }
             if self.last_query_non_empty && !self.results.is_empty() {
                 self.closing_results = self
                     .results
@@ -2870,6 +2878,22 @@ fn consume_prefix_chip(
         }
     };
     Some((first.to_string(), mode, rest.trim().to_string()))
+}
+
+/// 从查询词中剥掉已被模式徽章吞掉的前缀（如 `cb `），返回模式内的关键词。
+/// 前缀比较忽略 ASCII 大小写；若查询不含该前缀（如传入的是未组合的原始关键词），原样返回。
+fn strip_chip_prefix<'a>(trimmed: &'a str, prefix: &str) -> &'a str {
+    let prefix_chars = prefix.chars().count();
+    let head: String = trimmed.chars().take(prefix_chars).collect();
+    if !head.eq_ignore_ascii_case(prefix) {
+        return trimmed;
+    }
+    let byte_idx = trimmed
+        .char_indices()
+        .nth(prefix_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    trimmed[byte_idx..].trim_start()
 }
 
 impl Focusable for LauncherView {

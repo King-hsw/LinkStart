@@ -106,7 +106,7 @@ impl LauncherView {
 
     fn set_max_results(&mut self, max: usize, cx: &mut Context<Self>) {
         self.config.max_results = max;
-        let query = self.input_state.read(cx).value().to_string();
+        let query = self.effective_query(cx);
         if !query.trim().is_empty() {
             self.refresh_results(&query);
         }
@@ -532,7 +532,7 @@ impl LauncherView {
         self.ensure_clipboard_watcher_started(cx);
         self.re_register_all_providers();
         self.file_search.reload_config(&self.config);
-        let query = self.input_state.read(cx).value().to_string();
+        let query = self.effective_query(cx);
         if !query.trim().is_empty() {
             self.refresh_results(&query);
         }
