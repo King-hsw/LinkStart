@@ -10,24 +10,53 @@ use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STGM_READ,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize, IPersistFile, STGM_READ,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+use windows::Win32::UI::Shell::{IShellLinkW, SHGetImageList, SHIL_EXTRALARGE, ShellLink};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
     GetObjectW, HBITMAP, HDC, ReleaseDC,
 };
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::UI::Shell::{
-    SHDefExtractIconW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
+    SHDefExtractIconW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
+    SHGetFileInfoW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
 const MAX_SCAN_DEPTH: usize = 4;
-const ICON_SIZE_PX: u32 = 32;
+/// 缓存图标的目标像素边长（与 macOS 64px 对齐，在 150%/200% DPI 缩放下依然清晰锐利）。
+const ICON_SIZE_PX: u32 = 64;
+
+/// COM STA 生命周期守卫：在应用扫描线程顶层初始化一次，退出作用域时配对反初始化，
+/// 确保 `IShellLinkW`、`SHDefExtractIconW`、`SHGetFileInfoW` 与 `SHGetImageList` 全程处于
+/// 合法的 COM STA 环境中，避免在 `CoUninitialize()` 后调用 Shell API 或逐个快捷方式反复开关 COM。
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // S_OK / S_FALSE 需要配对 CoUninitialize；RPC_E_CHANGED_MODE 等失败码无需也不可反初始化
+        Self {
+            should_uninit: init.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 pub fn scan_applications() -> Vec<SearchItem> {
+    let _com_guard = ComGuard::init_sta();
     let icon_cache_dir = Storage::default_location().ok().map(|st| st.icons_dir());
 
     let mut roots = Vec::new();
@@ -161,7 +190,8 @@ fn resolve_cached_icon(lnk_path: &Path, icon_cache_dir: Option<&Path>) -> IconSo
 }
 
 fn icon_cache_key(lnk_path: &Path) -> u64 {
-    // 组合快捷方式路径与修改时间生成稳定的 64 位 FNV-1a 缓存键，快捷方式更新时自动失效
+    // 组合快捷方式路径、修改时间与目标尺寸生成稳定的 64 位 FNV-1a 缓存键；
+    // 快捷方式更新或图标规格升级时缓存自动失效。
     let mtime_secs = lnk_path
         .metadata()
         .and_then(|m| m.modified())
@@ -181,22 +211,41 @@ fn icon_cache_key(lnk_path: &Path) -> u64 {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
+    for byte in ICON_SIZE_PX.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
     hash
+}
+
+/// 判断快捷方式记录的图标路径是否应交由 `SHDefExtractIconW` 解析：
+/// - 显式存在的本地文件直接放行；
+/// - 无目录部分的裸文件名（如 `shell32.dll`、`imageres.dll`）也直接放行，由 Windows
+///   按系统目录搜索顺序定位；
+/// - 带目录但目标不存在的陈旧路径则跳过，回退到目标程序或 `.lnk` 自身图标。
+fn should_try_icon_location(path: &Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    path.parent()
+        .is_none_or(|parent| parent.as_os_str().is_empty())
+        && path.file_name().is_some()
 }
 
 fn render_lnk_icon_png(lnk_path: &Path) -> Option<Vec<u8>> {
     unsafe {
         let (target, icon_location) = resolve_lnk(lnk_path);
 
-        // 优先使用快捷方式本身记录的图标位置（可为 exe/dll + 索引或资源 ID），
-        // 其次取解析出的目标程序图标，最后退回 .lnk 自身图标（会带快捷方式箭头角标）。
+        // 优先使用快捷方式本身记录的图标位置（含系统裸 DLL + 索引/资源 ID），
+        // 其次从目标程序资源直接提取 64px 图标或走 Shell 高清图像列表，
+        // 最后退回 .lnk 自身图标（可能带快捷方式箭头角标）。
         let hicon = icon_location
-            .filter(|(file, _)| file.is_file())
+            .filter(|(file, _)| should_try_icon_location(file))
             .and_then(|(file, index)| extract_icon_resource(&file, index))
             .or_else(|| {
-                target
-                    .filter(|path| path.is_file())
-                    .and_then(|path| shell_icon(&path))
+                target.filter(|path| path.is_file()).and_then(|path| {
+                    extract_icon_resource(&path, 0).or_else(|| shell_icon(&path))
+                })
             })
             .or_else(|| shell_icon(lnk_path))?;
 
@@ -210,20 +259,8 @@ fn render_lnk_icon_png(lnk_path: &Path) -> Option<Vec<u8>> {
 
 /// 通过 `IShellLinkW` 解析快捷方式的真实目标与自定义图标位置，
 /// 用于绕开直接对 `.lnk` 取图标时附带的快捷方式箭头角标。
-fn resolve_lnk(lnk_path: &Path) -> (Option<PathBuf>, Option<(PathBuf, i32)>) {
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        // S_OK / S_FALSE 需要配对 CoUninitialize；RPC_E_CHANGED_MODE 表示线程已按其他模式初始化，无需也无法反初始化
-        let should_uninit = init.is_ok();
-        let resolved = resolve_lnk_inner(lnk_path);
-        if should_uninit {
-            CoUninitialize();
-        }
-        resolved
-    }
-}
-
-unsafe fn resolve_lnk_inner(lnk_path: &Path) -> (Option<PathBuf>, Option<(PathBuf, i32)>) {
+/// 调用线程需已通过 [`ComGuard`] 初始化 COM STA。
+unsafe fn resolve_lnk(lnk_path: &Path) -> (Option<PathBuf>, Option<(PathBuf, i32)>) {
     let mut target = None;
     let mut icon_location = None;
 
@@ -294,9 +331,30 @@ fn expand_env(value: &str) -> String {
     }
 }
 
-/// 走 shell 关联取图标（对目标 exe 或普通文件返回无角标的原始图标）。
+/// 走 shell 关联取图标（对目标 exe 或普通文件返回无角标的原始图标）：
+/// 优先经 `SHGetFileInfoW(SHGFI_SYSICONINDEX)` + `SHGetImageList(SHIL_EXTRALARGE)` 获取高清图标，
+/// 失败时回退 `SHGetFileInfoW(SHGFI_ICON | SHGFI_LARGEICON)`。
 unsafe fn shell_icon(path: &Path) -> Option<HICON> {
     let wide = encode_wide_null(path);
+
+    let mut sys_info: SHFILEINFOW = std::mem::zeroed();
+    if SHGetFileInfoW(
+        wide.as_ptr(),
+        0,
+        &mut sys_info,
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_SYSICONINDEX,
+    ) != 0
+    {
+        if let Ok(image_list) = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32) {
+            if let Ok(hicon) = image_list.GetIcon(sys_info.iIcon, ILD_TRANSPARENT.0) {
+                if !hicon.is_invalid() {
+                    return Some(hicon.0);
+                }
+            }
+        }
+    }
+
     let mut info: SHFILEINFOW = std::mem::zeroed();
     let ok = SHGetFileInfoW(
         wide.as_ptr(),
@@ -308,7 +366,8 @@ unsafe fn shell_icon(path: &Path) -> Option<HICON> {
     (ok != 0 && !info.hIcon.is_null()).then_some(info.hIcon)
 }
 
-/// 按快捷方式记录的图标位置（文件 + 索引，负索引表示资源 ID）直接从资源中提取图标。
+/// 按快捷方式记录的图标位置（文件 + 索引，负索引表示资源 ID）直接从资源中提取 64px 图标。
+/// 仅当 `SHDefExtractIconW` 返回 `S_OK (0)` 时采纳，避免把 `S_FALSE (1)` 误判为成功。
 unsafe fn extract_icon_resource(file: &Path, index: i32) -> Option<HICON> {
     let wide = encode_wide_null(file);
     let mut large: HICON = std::ptr::null_mut();
@@ -320,7 +379,14 @@ unsafe fn extract_icon_resource(file: &Path, index: i32) -> Option<HICON> {
         std::ptr::null_mut(),
         ICON_SIZE_PX | (ICON_SIZE_PX << 16),
     );
-    (hr >= 0 && !large.is_null()).then_some(large)
+    if hr == 0 && !large.is_null() {
+        Some(large)
+    } else {
+        if !large.is_null() {
+            DestroyIcon(large);
+        }
+        None
+    }
 }
 
 /// 将 HICON 转为 RGBA 像素。32 位图标直接取颜色位图的 alpha 通道；
