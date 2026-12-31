@@ -1098,17 +1098,21 @@ impl LauncherView {
         self.clear_toast();
         self.active_chip = None;
         // 快捷建议同样可能携带 `<prefix> <词>`：命中模式前缀时把前缀吞进徽章
-        if let Some((prefix, mode, rest)) =
+        let refresh_query = if let Some((prefix, mode, rest)) =
             consume_prefix_chip(&self.config.search_templates, &query)
         {
             self.active_chip = Some((prefix, mode));
+            // 关键词为空（如 `cb `）时按空查询刷新，剪贴板模式会直接列出全部历史
+            let refresh_query = self.compose_query(&rest);
             self.input_state
-                .update(cx, |state, cx| state.set_value(rest, window, cx));
+                .update(cx, |state, cx| state.set_value(&rest, window, cx));
+            refresh_query
         } else {
             self.input_state
                 .update(cx, |state, cx| state.set_value(query.clone(), window, cx));
-        }
-        self.refresh_results(&query);
+            query
+        };
+        self.refresh_results(&refresh_query);
         window.focus(&self.input_state.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -1358,6 +1362,26 @@ impl LauncherView {
 
         // 输入为空时不展示下拉列表，保留退场快照以配合弹簧窗口高度平滑折回收起
         if trimmed.is_empty() {
+            // 剪贴板徽章已激活（输入过 `cb ` 前缀+空格）但查询词为空：直接列出全部剪贴板历史
+            if matches!(self.active_chip, Some((_, ActiveQueryMode::Clipboard))) {
+                let items = self
+                    .clipboard_history
+                    .read()
+                    .map(|guard| guard.query_items("", 30))
+                    .unwrap_or_default();
+                if self.results.is_empty() && !items.is_empty() {
+                    self.dropdown_open_epoch = self.dropdown_open_epoch.wrapping_add(1);
+                }
+                self.last_query_non_empty = true;
+                self.closing_results.clear();
+                self.async_file_results.clear();
+                self.is_file_searching = false;
+                self.last_file_search_ms = None;
+                self.file_search.cancel_pending();
+                self.sync_results = items;
+                self.merge_results();
+                return;
+            }
             if self.last_query_non_empty && !self.results.is_empty() {
                 self.closing_results = self
                     .results
@@ -1802,12 +1826,9 @@ impl LauncherView {
         if trimmed.is_empty() {
             return ActiveQueryMode::Default;
         }
-        let lower = trimmed.to_lowercase();
-
-        if matches!(lower.as_str(), "cb" | "clip" | "剪贴板")
-            || trimmed
-                .split_once(char::is_whitespace)
-                .is_some_and(|(p, _)| matches!(p.to_lowercase().as_str(), "cb" | "clip" | "剪贴板"))
+        if trimmed
+            .split_once(char::is_whitespace)
+            .is_some_and(|(p, _)| matches!(p.to_lowercase().as_str(), "cb" | "clip" | "剪贴板"))
         {
             return ActiveQueryMode::Clipboard;
         }
@@ -2729,7 +2750,7 @@ impl LauncherView {
         quick_chips.push(
             Self::empty_action_chip("empty-try-cb", IconName::Copy, "剪贴板历史 (cb)", palette)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.apply_quick_query("cb", window, cx);
+                    this.apply_quick_query("cb ", window, cx);
                 }))
                 .into_any_element(),
         );
