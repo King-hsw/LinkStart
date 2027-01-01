@@ -47,10 +47,14 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          set -euo pipefail
+          VERSION=$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml | tr -d '\r')
           APP="LinkStart.app"
-          mkdir -p "$APP/Contents/MacOS"
+          rm -rf "$APP" dmg-stage
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp target/release/link-start "$APP/Contents/MacOS/link-start"
-          cat > "$APP/Contents/Info.plist" <<'EOF'
+          cp assets/icon.icns "$APP/Contents/Resources/icon.icns"
+          cat > "$APP/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -59,28 +63,41 @@ jobs:
             <key>CFBundleDisplayName</key><string>Link Start</string>
             <key>CFBundleIdentifier</key><string>com.linkstart.app</string>
             <key>CFBundleExecutable</key><string>link-start</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.1.0</string>
-            <key>CFBundleVersion</key><string>0.1.0</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
             <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
             <key>LSUIElement</key><true/>
           </dict>
           </plist>
           EOF
+          plutil -lint "$APP/Contents/Info.plist"
           codesign --force --deep --sign - "$APP"
-          hdiutil create -volname "Link Start" -srcfolder "$APP" -ov -format UDZO "LinkStart-macos-$(uname -m).dmg"
+          mkdir -p dmg-stage
+          cp -R "$APP" dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname "Link Start" -srcfolder dmg-stage -ov -format UDZO "LinkStart-macos-$(uname -m).dmg"
 
       - name: Package Windows zip
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path target/release/link-start.exe -DestinationPath "LinkStart-windows-${{ runner.arch }}.zip"
+          Compress-Archive -Path target/release/link-start.exe -DestinationPath "LinkStart-windows-${{ runner.arch }}.zip" -Force
 
       - name: Package Linux tar.gz
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          tar -czf "LinkStart-linux-$(uname -m).tar.gz" -C target/release link-start
+          set -euo pipefail
+          STAGE="linux-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/icons"
+          cp target/release/link-start "$STAGE/link-start"
+          cp assets/icon-256.png "$STAGE/icons/link-start.png"
+          cp assets/link-start.desktop "$STAGE/link-start.desktop"
+          tar -czf "LinkStart-linux-$(uname -m).tar.gz" -C "$STAGE" link-start icons/link-start.png link-start.desktop
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4

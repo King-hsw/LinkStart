@@ -237,7 +237,7 @@ mod imp {
 
     fn desktop_entry_content(exe: &Path) -> String {
         format!(
-            "[Desktop Entry]\nType=Application\nName=Link Start\nComment=Raycast 风格效率启动器（后台常驻）\nExec={} {}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            "[Desktop Entry]\nType=Application\nName=Link Start\nComment=Raycast 风格效率启动器（后台常驻）\nIcon=link-start\nExec={} {}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
             desktop_exec_quote(exe),
             BACKGROUND_ARG
         )

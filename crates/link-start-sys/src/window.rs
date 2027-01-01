@@ -100,10 +100,12 @@ mod win32_visibility {
             DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
         };
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
-            WS_EX_TOOLWINDOW,
+            GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+            LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+            SetWindowLongPtrW, SetWindowPos, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
         };
 
         let hwnd = hwnd as *mut c_void;
@@ -111,6 +113,35 @@ mod win32_visibility {
         let border_color = DWMWA_COLOR_NONE;
         let nc_rendering = DWMNCRP_DISABLED;
         unsafe {
+            // 为窗口绑定内嵌应用图标（资源 ID = 1，由 link-start-ui/build.rs 编入），
+            // 确保任务管理器、窗口切换器等系统界面展示一致的品牌图标。
+            let hmodule = GetModuleHandleW(core::ptr::null());
+            if !hmodule.is_null() {
+                let icon_res_id = 1usize as *const u16;
+                let big_icon = LoadImageW(
+                    hmodule,
+                    icon_res_id,
+                    IMAGE_ICON,
+                    GetSystemMetrics(SM_CXICON),
+                    GetSystemMetrics(SM_CYICON),
+                    LR_SHARED,
+                );
+                if !big_icon.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big_icon as isize);
+                }
+                let small_icon = LoadImageW(
+                    hmodule,
+                    icon_res_id,
+                    IMAGE_ICON,
+                    GetSystemMetrics(SM_CXSMICON),
+                    GetSystemMetrics(SM_CYSMICON),
+                    LR_SHARED,
+                );
+                if !small_icon.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
+                }
+            }
+
             // 工具窗口样式：清除 WS_EX_APPWINDOW 并追加 WS_EX_TOOLWINDOW，然后通知窗口管理器刷新缓存
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
             let updated_ex_style =

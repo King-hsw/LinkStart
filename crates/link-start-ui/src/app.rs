@@ -1,3 +1,4 @@
+use crate::assets::APP_LOGO_ASSET;
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Theme, ThemeMode,
     input::{Input, InputEvent, InputState},
@@ -363,7 +364,7 @@ pub struct LauncherView {
     input_window_drag: Option<link_start_sys::WindowDrag>,
     #[cfg(target_os = "macos")]
     top_anchored_window: Option<TopAnchoredWindow>,
-    icon_cache: Entity<RetainAllImageCache>,
+    pub(crate) icon_cache: Entity<RetainAllImageCache>,
     scroll_handle: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -3231,6 +3232,8 @@ impl Render for LauncherView {
         let header_has_bottom_divider =
             show_search_dropdown || show_closing_drawer || show_compact_toast || self.view_mode != ViewMode::Search;
 
+        let show_brand_logo = !self.is_file_searching && active_mode == ActiveQueryMode::Default;
+
         let search_leading_icon: AnyElement = if self.is_file_searching {
             div()
                 .text_color(palette.accent)
@@ -3243,6 +3246,23 @@ impl Render for LauncherView {
                     |el, alpha| el.opacity(alpha),
                 )
                 .into_any_element()
+        } else if show_brand_logo {
+            img(APP_LOGO_ASSET)
+                .w(px(28.))
+                .h(px(28.))
+                .object_fit(ObjectFit::Contain)
+                .image_cache(&self.icon_cache)
+                .with_fallback(move || {
+                    div()
+                        .text_color(if is_input_focused || has_query {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        })
+                        .child(Icon::new(IconName::Search))
+                        .into_any_element()
+                })
+                .into_any_element()
         } else {
             let (icon_name, icon_color) = match active_mode {
                 ActiveQueryMode::File => (IconName::Folder, palette.mode_file_text),
@@ -3252,14 +3272,7 @@ impl Render for LauncherView {
                     (IconName::Globe, palette.mode_url_text)
                 }
                 ActiveQueryMode::Tool => (IconName::SquareTerminal, palette.mode_tool_text),
-                ActiveQueryMode::Default => (
-                    IconName::Search,
-                    if is_input_focused || has_query {
-                        palette.accent
-                    } else {
-                        palette.text_secondary
-                    },
-                ),
+                ActiveQueryMode::Default => unreachable!("handled by show_brand_logo branch"),
             };
             div()
                 .text_color(icon_color)
@@ -3350,10 +3363,12 @@ impl Render for LauncherView {
                         .h(px(28.))
                         .flex_shrink_0()
                         .rounded(px(8.))
-                        .bg(if has_query || is_input_focused {
-                            palette.accent_soft
-                        } else {
-                            palette.pill_bg
+                        .when(!show_brand_logo, |el| {
+                            el.bg(if has_query || is_input_focused {
+                                palette.accent_soft
+                            } else {
+                                palette.pill_bg
+                            })
                         })
                         .flex()
                         .items_center()

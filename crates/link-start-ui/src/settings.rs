@@ -2,14 +2,15 @@ use crate::app::{
     LauncherView, SEARCH_BAR_HEIGHT, SettingsTab, UiPalette, ViewMode, format_compact_count,
     resolve_theme_mode,
 };
+use crate::assets::APP_LOGO_ASSET;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, Context, Focusable, FontWeight, MouseButton,
+    Animation, AnimationExt, AnyElement, Context, Focusable, FontWeight, MouseButton, ObjectFit,
     PathPromptOptions, SharedString, SpringAnimation, SpringConfig, Window, WindowControlArea, div,
-    ease_out_quint, px, rgba,
+    ease_out_quint, img, px, rgba,
 };
 use link_start_core::SearchTemplate;
 use link_start_sys::{AppConfig, AppLauncher, Clipboard, FileIndexStatus, ThemePreference};
@@ -905,6 +906,81 @@ impl LauncherView {
                                     })),
                             ),
                     )),
+            )
+            // 3. 关于 Link Start
+            .child(
+                Self::section_card(palette).child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    img(APP_LOGO_ASSET)
+                                        .w(px(44.))
+                                        .h(px(44.))
+                                        .flex_shrink_0()
+                                        .object_fit(ObjectFit::Contain)
+                                        .image_cache(&self.icon_cache),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.text_primary)
+                                                        .child("Link Start"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(6.))
+                                                        .py(px(1.))
+                                                        .rounded(px(5.))
+                                                        .bg(palette.accent_soft)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.accent)
+                                                        .child(concat!(
+                                                            "v",
+                                                            env!("CARGO_PKG_VERSION")
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_secondary)
+                                                .truncate()
+                                                .child("跨平台极速效率启动器 · MIT / Apache-2.0"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Self::action_button("settings-open-github", "GitHub 主页", false, palette)
+                                .on_click(|_, _, cx| {
+                                    cx.open_url("https://github.com/King-hsw/LinkStart");
+                                }),
+                        ),
+                ),
             )
             .into_any_element()
     }

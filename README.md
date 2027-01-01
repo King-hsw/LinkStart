@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" width="128" alt="Link Start Logo" />
+</p>
+
 # Link Start
 
 跨平台（macOS / Windows / Linux）Raycast 风格效率启动器，采用 Cargo Workspace 三层解耦架构：
@@ -5,8 +9,9 @@
 - `crates/link-start-core`：纯业务逻辑、声明式插件协议、双模式 `CommandProvider`、Frecency 排序、拼音预处理、`nucleo-matcher` 权重搜索引擎，以及内置计算器、网页搜索与系统控制命令 Provider（零 UI / 零 OS 依赖）。
 - `crates/link-start-sys`：跨平台系统集成层（三平台条件编译应用扫描、UTF-16 本地化名称解析、分离进程启动、剪贴板、`config.json`/`usage.json` 原子持久化、`global-hotkey` 异步桥接、外部进程插件宿主）。
 - `crates/link-start-ui`：GPUI + `gpui-kit`（内置 `gpui-component`）桌面薄外壳（产物二进制名为 `link-start`）。
+- `assets/`：跨平台应用图标与桌面入口资源（1024px 主图 `icon.png`、含完整 Retina `@2x` 规格的 `icon.icns`、Windows 混合规格 `icon.ico`、UI/Linux 用 `icon-256.png` 及 `link-start.desktop`）。
 - `examples/plugins/hello-plugin`：零依赖 Python 3 外部动态插件示例。
-- `.github/workflows/ci.yml`：macOS / Windows / Linux 三端自动编译与测试工作流。
+- `.github/workflows/ci.yml` / `release.yml`：macOS / Windows / Linux 三端自动编译、测试与标签发布（自动打包 `.dmg` / `.zip` / `.tar.gz` 与 `SHA256SUMS.txt`）工作流。
 
 ## 本机编译与验证步骤
 

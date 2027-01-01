@@ -2,6 +2,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod assets;
 mod settings;
 
 use app::{
@@ -61,7 +62,7 @@ fn main() {
         .any(|arg| arg == link_start_sys::autostart::BACKGROUND_ARG);
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(assets::AppAssets)
         .run(move |cx| {
             // 必须在使用任何 gpui-component 组件前初始化
             gpui_kit::init(cx);
